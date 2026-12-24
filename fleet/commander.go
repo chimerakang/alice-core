@@ -127,9 +127,27 @@ type DispatchRequest struct {
 	Priority int
 	// Budget, when set, caps this task's total usage. See Task.Budget.
 	Budget Limit
+	// AllowUnverified lets a ship task be dispatched to a project that has
+	// no VerifyCommands. Without it such a dispatch is refused with
+	// ErrNoVerifyCommands, because the task's result could not be accepted
+	// by anything but the owner's eye. Its use is written to the audit log.
+	AllowUnverified bool
 }
 
+// ErrNoVerifyCommands is returned by Dispatch for a ship task whose project
+// has no VerifyCommands, unless the request sets AllowUnverified.
+var ErrNoVerifyCommands = errors.New("fleet: project has no verification commands")
+
+// unverifiedNote marks, in the audit log, a dispatch that was let through
+// with AllowUnverified.
+const unverifiedNote = " [unverified: project has no verification commands]"
+
 // Dispatch queues a task and nudges the scheduler to look at it.
+//
+// A ship task needs something to accept it: dispatching one to a project
+// with no VerifyCommands is refused with ErrNoVerifyCommands unless the
+// request sets AllowUnverified. A scout task is checked by its report and is
+// not affected.
 func (c *Commander) Dispatch(ctx context.Context, actor Actor, req DispatchRequest) (Task, error) {
 	if err := c.check(actor); err != nil {
 		return Task{}, err
@@ -141,6 +159,21 @@ func (c *Commander) Dispatch(ctx context.Context, actor Actor, req DispatchReque
 	)
 	if req.Issue > 0 {
 		detail = fmt.Sprintf("issue #%d", req.Issue)
+	}
+	if req.Shape == "" || req.Shape == ShapeShip {
+		project, perr := c.Store.GetProject(ctx, req.ProjectID)
+		switch {
+		case perr != nil:
+			return Task{}, c.audit(ctx, actor, CmdDispatch, req.ProjectID, "", detail, perr)
+		case project.hasVerifyCommands():
+		case !req.AllowUnverified:
+			refused := fmt.Errorf("%w: %s", ErrNoVerifyCommands, project.ID)
+			return Task{}, c.audit(ctx, actor, CmdDispatch, req.ProjectID, "", detail, refused)
+		default:
+			detail += unverifiedNote
+		}
+	}
+	if req.Issue > 0 {
 		task, err = c.issues().Dispatch(ctx, req.ProjectID, req.Issue, DispatchOptions{Shape: req.Shape, Model: req.Model, Priority: req.Priority, Budget: req.Budget})
 	} else {
 		task, err = c.Store.CreateTask(ctx, NewTask{
