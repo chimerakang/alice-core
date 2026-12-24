@@ -115,6 +115,17 @@ var (
 	ErrRemoteNotFound = errors.New("fleet: remote not found")
 )
 
+// hasVerifyCommands reports whether the project has at least one non-blank
+// verification command.
+func (p Project) hasVerifyCommands() bool {
+	for _, command := range p.VerifyCommands {
+		if strings.TrimSpace(command) != "" {
+			return true
+		}
+	}
+	return false
+}
+
 var projectIDRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,62}$`)
 
 // Slug reduces s to a valid project ID, or "" when nothing usable remains.
