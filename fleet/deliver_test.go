@@ -703,3 +703,81 @@ func TestDeliver_DirectPRStaysReviewableWithAcceptanceGate(t *testing.T) {
 		t.Fatalf("merge = %+v, %v", final, err)
 	}
 }
+
+// With DirectPRDoneOnMerge, done means the work is on the target branch.
+func TestDeliver_DirectPRDoneOnMerge(t *testing.T) {
+	deliverWaiting := func(t *testing.T) (*deliveryEnv, Task) {
+		t.Helper()
+		e := newDeliveryEnv(t, TrustDirectPR)
+		e.deliverer.DirectPRDoneOnMerge = true
+		task := e.reviewReady("Add the feature")
+		d := e.deliver(task.ID)
+		if !d.Pushed || d.Task.Status != StatusReviewReady || d.Task.PRNumber != 7 {
+			t.Fatalf("an opened pull request must not finish the task: %+v (%s)", d, d.Task.Status)
+		}
+		if len(e.forge.opened) != 1 || len(e.forge.merged) != 0 {
+			t.Fatalf("opened %d, merged %d", len(e.forge.opened), len(e.forge.merged))
+		}
+		return e, d.Task
+	}
+
+	t.Run("approve merges the pull request", func(t *testing.T) {
+		e, task := deliverWaiting(t)
+		final, err := e.deliverer.Approve(ctx, task.ID, "ck")
+		if err != nil || final.Status != StatusDone || !reflect.DeepEqual(e.forge.merged, []int{7}) {
+			t.Fatalf("approve = %s, %v, merged %v", final.Status, err, e.forge.merged)
+		}
+		if !strings.Contains(final.StatusReason, "approved by ck: merged") {
+			t.Errorf("reason = %q", final.StatusReason)
+		}
+	})
+
+	t.Run("merge does the same", func(t *testing.T) {
+		e, task := deliverWaiting(t)
+		final, err := e.deliverer.Merge(ctx, task.ID, "ck")
+		if err != nil || final.Status != StatusDone || !reflect.DeepEqual(e.forge.merged, []int{7}) {
+			t.Fatalf("merge = %s, %v, merged %v", final.Status, err, e.forge.merged)
+		}
+	})
+
+	t.Run("delivering again opens no second pull request", func(t *testing.T) {
+		e, task := deliverWaiting(t)
+		d := e.deliver(task.ID)
+		if d.Task.Status != StatusReviewReady || len(e.forge.opened) != 1 {
+			t.Fatalf("second delivery: %s, %d pull requests", d.Task.Status, len(e.forge.opened))
+		}
+	})
+
+	t.Run("a merge on the forge finishes the task", func(t *testing.T) {
+		e, task := deliverWaiting(t)
+		rec := &Reconciler{Store: e.store, PullRequests: &fakePullRequests{states: map[int]PullRequestState{7: PullRequestMerged}}}
+		got, err := rec.Scan(ctx)
+		if err != nil || len(got) != 1 || got[0].TaskID != task.ID || got[0].To != StatusDone {
+			t.Fatalf("reconciliations = %+v, %v", got, err)
+		}
+		if len(e.forge.merged) != 0 {
+			t.Error("the fleet must not merge what was already merged")
+		}
+	})
+
+	t.Run("a pull request closed unmerged is not done", func(t *testing.T) {
+		e, task := deliverWaiting(t)
+		rec := &Reconciler{Store: e.store, PullRequests: &fakePullRequests{states: map[int]PullRequestState{7: PullRequestClosed}}}
+		if _, err := rec.Scan(ctx); err != nil {
+			t.Fatal(err)
+		}
+		after, err := e.store.GetTask(ctx, task.ID)
+		if err != nil || after.Status != StatusNeedsDecision || after.StatusReason != "pull request #7 was closed without merging" {
+			t.Fatalf("task = %s (%q), %v", after.Status, after.StatusReason, err)
+		}
+	})
+
+	t.Run("before delivery there is nothing to approve", func(t *testing.T) {
+		e := newDeliveryEnv(t, TrustDirectPR)
+		e.deliverer.DirectPRDoneOnMerge = true
+		task := e.reviewReady("Add the feature")
+		if _, err := e.deliverer.Approve(ctx, task.ID, "ck"); !errors.Is(err, ErrNothingToApprove) {
+			t.Fatalf("Approve before the pull request exists: %v", err)
+		}
+	})
+}
