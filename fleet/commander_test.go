@@ -16,6 +16,16 @@ func (e *runnerEnv) commander() *Commander {
 	return &Commander{Store: e.store, Scheduler: e.scheduler(2)}
 }
 
+// setVerifyCommands gives a project its acceptance commands. A project needs
+// at least one before a ship task can be dispatched to it without
+// AllowUnverified.
+func setVerifyCommands(t *testing.T, store *Store, projectID string, commands ...string) {
+	t.Helper()
+	if _, err := store.UpdateProject(ctx, projectID, func(p *Project) error { p.VerifyCommands = commands; return nil }); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func (e *runnerEnv) audit(filter AuditFilter) []AuditEntry {
 	e.t.Helper()
 	entries, err := e.store.ListAudit(ctx, filter)
@@ -110,6 +120,7 @@ func TestCommander_ProjectCommandsAreAudited(t *testing.T) {
 func TestCommander_DispatchRunsThroughTheScheduler(t *testing.T) {
 	e := newRunnerEnv(t)
 	c := e.commander()
+	setVerifyCommands(t, e.store, "app", "true")
 	e.script(lineInit, lineResultOK)
 	stop := e.startScheduler(c.Scheduler)
 	defer stop()
@@ -137,9 +148,70 @@ func TestCommander_DispatchRunsThroughTheScheduler(t *testing.T) {
 	}
 }
 
+func TestCommander_DispatchNeedsVerifyCommands(t *testing.T) {
+	e := newRunnerEnv(t)
+	// No scheduler: these tasks are only dispatched, never run.
+	c := &Commander{Store: e.store}
+
+	refused := map[string]DispatchRequest{
+		"a ship task":              {ProjectID: "app", Goal: "Add dark mode"},
+		"an explicit ship task":    {ProjectID: "app", Goal: "Add dark mode", Shape: ShapeShip},
+		"a ship task for an issue": {ProjectID: "app", Issue: 42},
+	}
+	for name, req := range refused {
+		task, err := c.Dispatch(ctx, owner, req)
+		if !errors.Is(err, ErrNoVerifyCommands) || task.ID != "" {
+			t.Errorf("%s to a project with no verification commands: task %q, err %v", name, task.ID, err)
+		}
+	}
+	if tasks, err := e.store.ListTasks(ctx, TaskFilter{}); err != nil || len(tasks) != 0 {
+		t.Fatalf("a refused dispatch must not create a task: %+v, %v", tasks, err)
+	}
+	entries := e.audit(AuditFilter{ProjectID: "app"})
+	if len(entries) != len(refused) {
+		t.Fatalf("every refusal must be audited: %+v", entries)
+	}
+	for _, entry := range entries {
+		if entry.Command != CmdDispatch || entry.OK || !strings.Contains(entry.Error, "no verification commands") {
+			t.Errorf("refusal entry = %+v", entry)
+		}
+	}
+
+	// A scout is accepted by its report, so it needs no commands.
+	if _, err := c.Dispatch(ctx, owner, DispatchRequest{ProjectID: "app", Goal: "Survey the code", Shape: ShapeScout}); err != nil {
+		t.Errorf("a scout must not need verification commands: %v", err)
+	}
+
+	// The owner's override lets the task through and leaves a mark.
+	waved, err := c.Dispatch(ctx, owner, DispatchRequest{ProjectID: "app", Goal: "Add dark mode", AllowUnverified: true})
+	if err != nil || waved.Status != StatusQueued {
+		t.Fatalf("AllowUnverified: task %+v, err %v", waved, err)
+	}
+	if got := e.audit(AuditFilter{TaskID: waved.ID}); len(got) != 1 || !got[0].OK || got[0].Detail != "Add dark mode"+unverifiedNote {
+		t.Errorf("an unverified dispatch must be marked in the audit log: %+v", got)
+	}
+
+	// With commands in place nothing is refused and nothing is marked, even
+	// when the override is set.
+	setVerifyCommands(t, e.store, "app", "go test ./...")
+	for _, req := range []DispatchRequest{
+		{ProjectID: "app", Goal: "Fix the login test"},
+		{ProjectID: "app", Goal: "Fix the login test", AllowUnverified: true},
+	} {
+		task, err := c.Dispatch(ctx, owner, req)
+		if err != nil {
+			t.Fatalf("dispatch to a project with verification commands: %v", err)
+		}
+		if got := e.audit(AuditFilter{TaskID: task.ID}); len(got) != 1 || got[0].Detail != "Fix the login test" {
+			t.Errorf("audit of a verified dispatch = %+v", got)
+		}
+	}
+}
+
 func TestCommander_DispatchFromAnIssue(t *testing.T) {
 	e := newIssueEnv(t)
 	c := &Commander{Store: e.store, Scheduler: e.sched}
+	setVerifyCommands(t, e.store, "app", "true")
 	task, err := c.Dispatch(ctx, owner, DispatchRequest{ProjectID: "app", Issue: 42, Model: "m"})
 	if err != nil {
 		t.Fatalf("Dispatch: %v", err)
@@ -623,8 +695,8 @@ func TestAudit_FiltersAndPaging(t *testing.T) {
 	web := Actor{ID: "ck", Via: "web"}
 	bot := Actor{ID: "cron", Via: "script"}
 
-	a, _ := c.Dispatch(ctx, web, DispatchRequest{ProjectID: "app", Goal: "one"})
-	b, _ := c.Dispatch(ctx, bot, DispatchRequest{ProjectID: "other", Goal: "two"})
+	a, _ := c.Dispatch(ctx, web, DispatchRequest{ProjectID: "app", Goal: "one", AllowUnverified: true})
+	b, _ := c.Dispatch(ctx, bot, DispatchRequest{ProjectID: "other", Goal: "two", AllowUnverified: true})
 	c.Cancel(ctx, web, a.ID, "")
 	c.Cancel(ctx, web, b.ID, "")
 	c.Retry(ctx, bot, a.ID) // refused: a cancelled task cannot be retried

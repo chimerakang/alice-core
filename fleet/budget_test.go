@@ -534,7 +534,7 @@ func TestCreateTask_RejectsANegativeBudget(t *testing.T) {
 func TestCommander_DispatchCarriesTheBudget(t *testing.T) {
 	e := newRunnerEnv(t)
 	cmd := &Commander{Store: e.store}
-	task, err := cmd.Dispatch(ctx, Actor{ID: "ck"}, DispatchRequest{ProjectID: "app", Goal: "x", Budget: Limit{CostUSD: 2}})
+	task, err := cmd.Dispatch(ctx, Actor{ID: "ck"}, DispatchRequest{ProjectID: "app", Goal: "x", Budget: Limit{CostUSD: 2}, AllowUnverified: true})
 	if err != nil || task.Budget != (Limit{CostUSD: 2}) {
 		t.Fatalf("task = %+v, %v", task.Budget, err)
 	}
