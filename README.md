@@ -213,6 +213,21 @@ The issue gets a comment when work starts and when it ends. A checklist item is 
 
 `fleet.Watcher` supervises without calling a model. It turns status changes into wakes (review ready, completed, failed, question, decision needed), reports running tasks that have gone quiet or over budget, and keeps each task's `Liveness` honest: with no evidence either way it is `unknown`, never `idle`. Wakes are durable: read them with `Store.PendingWakes` and acknowledge each with `Store.ConsumeWake` once it has been acted on.
 
+`fleet.Reconciler` keeps tasks that are waiting on the owner in step with GitHub, also without calling a model. Work often continues outside the fleet, and a task whose question has already been answered there should not sit in the inbox:
+
+```go
+rec := &fleet.Reconciler{Store: store} // Interval defaults to 10 minutes
+go rec.Run(ctx)
+```
+
+| What happened on GitHub | A `review_ready` task | A `needs_decision` task |
+|---|---|---|
+| its pull request was merged | `done` | `done` |
+| its pull request was closed without merging | `needs_decision` | unchanged |
+| no open pull request, and its issue was closed | `cancelled` | `cancelled` |
+
+Queued, running and verifying tasks are never touched, nor is any checkout or branch. When GitHub cannot be reached nothing changes. Each change is written to the task's event log as `reconcile.applied`.
+
 `Scheduler.Run` begins with `Runner.Recover`, which reconciles stored state with reality after a crash or restart: a task stored as running with no process behind it is marked dead and moved to `needs_decision` with its session intact, an agent process that outlived the host is stopped, and checkouts that no unfinished task owns are reported (never deleted). Set `Scheduler.OnRecovery` to receive the report.
 
 ### Operating the fleet
