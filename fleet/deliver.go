@@ -31,6 +31,14 @@ type Deliverer struct {
 	Forge Forge
 	// RequireDirectPRReview keeps a delivered task reviewable until acceptance.
 	RequireDirectPRReview func(context.Context, string) bool
+	// DirectPRDoneOnMerge changes what done means in direct-pr mode. When
+	// false, opening the pull request finishes the task, whatever happens
+	// to the pull request afterwards. When true, the task stays
+	// review_ready until the pull request is merged: by Approve or Merge,
+	// or on the forge, which the Reconciler notices. A pull request closed
+	// without merging then sends the task to needs_decision instead of
+	// leaving it counted as done.
+	DirectPRDoneOnMerge bool
 	// BeforeLanding validates application-specific acceptance requirements.
 	BeforeLanding func(context.Context, string) error
 }
@@ -169,7 +177,7 @@ func (d *Deliverer) Deliver(ctx context.Context, taskID string) (Delivery, error
 		_, _ = d.Store.AppendEvent(recCtx, taskID, EventDeliveryPROpened, map[string]any{"url": url, "number": number})
 	}
 
-	if task.TrustMode == TrustDirectPR && (d.RequireDirectPRReview == nil || !d.RequireDirectPRReview(recCtx, taskID)) {
+	if task.TrustMode == TrustDirectPR && !d.DirectPRDoneOnMerge && (d.RequireDirectPRReview == nil || !d.RequireDirectPRReview(recCtx, taskID)) {
 		// Opening the pull request is the whole job in this mode.
 		out.Task, err = d.Store.Transition(recCtx, taskID, StatusDone, "pull request opened: "+out.PRURL)
 		if err != nil {
@@ -191,6 +199,9 @@ func (d *Deliverer) Deliver(ctx context.Context, taskID string) (Delivery, error
 //     task's branch. If that is not possible because the default branch has
 //     moved on, ErrNotFastForward is returned and nothing changes.
 //   - no-mistakes: the task's pull request is merged.
+//   - direct-pr: a task still waiting with its pull request open (see
+//     DirectPRDoneOnMerge and RequireDirectPRReview) has it merged. Before
+//     delivery there is nothing to approve.
 //
 // approver is recorded for the audit trail. There is one approver, the
 // project's owner; checking who may call this is the caller's job.
@@ -227,6 +238,14 @@ func (d *Deliverer) Approve(ctx context.Context, taskID, approver string) (Task,
 	case TrustNoMistakes:
 		if task.PRNumber == 0 {
 			return Task{}, fmt.Errorf("%w: task %s has no pull request yet; deliver it first", ErrNothingToApprove, taskID)
+		}
+		if err := d.forge().MergePullRequest(ctx, task.WorktreePath, task.PRNumber); err != nil {
+			return Task{}, err
+		}
+		landed = "merged " + task.PRURL
+	case TrustDirectPR:
+		if task.PRNumber == 0 {
+			return Task{}, fmt.Errorf("%w: %s mode has no approval step before its pull request is opened", ErrNothingToApprove, task.TrustMode)
 		}
 		if err := d.forge().MergePullRequest(ctx, task.WorktreePath, task.PRNumber); err != nil {
 			return Task{}, err
