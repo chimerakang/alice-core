@@ -155,7 +155,7 @@ func AssistantAwaitsInput(text string) bool {
 	}
 	lower := strings.ToLower(trimmed)
 	choiceSignals := []string{
-		"(a)", "(b)", "a)", "b)", "a.", "b.",
+		"(a)", "(b)",
 		"選項", "选项", "方案", "option",
 		"第一個", "第一个", "第二個", "第二个",
 	}
@@ -165,6 +165,12 @@ func AssistantAwaitsInput(text string) bool {
 			hasChoiceSignal = true
 			break
 		}
+	}
+	for _, marker := range []string{"a)", "b)", "a.", "b."} {
+		if hasChoiceSignal {
+			break
+		}
+		hasChoiceSignal = hasListMarker(lower, marker)
 	}
 	if hasChoiceSignal {
 		waitingPhrases := []string{
@@ -189,6 +195,30 @@ func AssistantAwaitsInput(text string) bool {
 		}
 	}
 	return false
+}
+
+// hasListMarker reports whether lower holds marker ("a)", "b.") standing on
+// its own, as the label of a choice. The same letters inside a word, a file
+// name or a version ("github.go", "data)") are not a choice.
+func hasListMarker(lower, marker string) bool {
+	asciiWord := func(c byte) bool {
+		return c == '_' || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+	}
+	for from := 0; ; {
+		i := strings.Index(lower[from:], marker)
+		if i < 0 {
+			return false
+		}
+		start := from + i
+		end := start + len(marker)
+		before := start == 0 || !asciiWord(lower[start-1])
+		// "a." must also end there: "a.go" and "a.b" go on.
+		after := marker[len(marker)-1] != '.' || end == len(lower) || !asciiWord(lower[end])
+		if before && after {
+			return true
+		}
+		from = start + 1
+	}
 }
 
 func BackendKindForModel(model string) BackendKind {
