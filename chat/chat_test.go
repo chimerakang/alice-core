@@ -177,11 +177,39 @@ func TestAssistantAwaitsInput(t *testing.T) {
 		{"Fixed the first bug. Should I continue?", true},
 		{"Should I continue? No — I went ahead and finished it.", false},
 		{"  Want me to continue?  ", true},
+		// List markers count only when they stand alone.
+		{"兩種做法：\nA. 重寫\nB. 修補\n你想先做哪個？", true},
+		{"Two ways: a) rewrite b) patch. Which one?", true},
+		{"做法：A.重寫 B.修補，要我先做哪一個", true},
+		{"`internal/app/hermes/github.go` 是唯一衝突。要不要補上由你決定。", false},
+		{"Updated data.go and schema.sql (see meta). What would you like next is up to the roadmap.", false},
+		{"Pinned v0.0.0-20261127030242-848fdfe2c89a. 要我說明的話再告訴我。", false},
 	}
 	for _, tc := range cases {
 		if got := AssistantAwaitsInput(tc.text); got != tc.want {
 			t.Errorf("AssistantAwaitsInput(%q) = %v, want %v", tc.text, got, tc.want)
 		}
+	}
+}
+
+// A finished task's report that names a file ending in "b.go" and leaves a
+// follow-up for the owner was taken for a question, and the task waited in
+// the inbox for weeks instead of being verified.
+func TestAssistantAwaitsInputIgnoresAReportThatNamesFiles(t *testing.T) {
+	report := "`origin/develop` 已合併進來並提交（`2114182`），#225 的行為沒有退回。\n\n" +
+		"驗證結果：\n" +
+		"- `go build ./...` 和 `go vet ./internal/...` 通過，`gofmt` 對我改過的檔案無輸出。\n" +
+		"- `go test ./internal/app` 全數通過（235 秒，0 個失敗）。\n\n" +
+		"## 合併與衝突\n" +
+		"- `internal/app/hermes/github.go` 是唯一衝突（modify/delete）。我維持刪除（`git rm`）。\n" +
+		"- `go.mod` 以 develop 的 alice-core `v0.0.0-20261127030242-848fdfe2c89a` 為準。\n\n" +
+		"## 應移植到 alice-core 的項目\n" +
+		"1. **派工用的較長時限 issue 讀取：** 在 `ghissue` 加入 `FetchIssueForDispatch`。\n" +
+		"2. **`FetchIssue` 行為差異：** alice-core 的 `ghissue.FetchIssue` 使用 `ghOutput`，沒有重試。\n\n" +
+		"給擁有者的決定：上述三項要不要在 alice-core 補上，以及何時重新 pin 版本。\n\n" +
+		"Completed items: item-2, item-3, item-4, item-5, item-6"
+	if AssistantAwaitsInput(report) {
+		t.Error("a completion report was taken for a question")
 	}
 }
 
