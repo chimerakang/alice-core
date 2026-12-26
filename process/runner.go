@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"log"
+	"os"
 	"os/exec"
 	"strings"
 	"sync"
@@ -34,6 +35,40 @@ var binaryTimeouts = map[string]time.Duration{
 }
 
 const fallbackTimeout = 30 * time.Second
+
+var (
+	binaryEnvMu sync.RWMutex
+	binaryEnv   = map[string]func() []string{}
+)
+
+// SetBinaryEnv makes every command that runs the named binary without an
+// explicit Options.Env inherit the current environment plus what extra
+// returns ("KEY=value" entries). extra is called for each such command; when
+// it returns nothing the command inherits the environment unchanged. A nil
+// extra removes the entry.
+//
+// It exists so a credential can reach one tool and nothing else: a token
+// given to gh this way is not in the environment of an agent started by the
+// same host.
+func SetBinaryEnv(name string, extra func() []string) {
+	binaryEnvMu.Lock()
+	defer binaryEnvMu.Unlock()
+	if extra == nil {
+		delete(binaryEnv, name)
+		return
+	}
+	binaryEnv[name] = extra
+}
+
+func extraEnvFor(name string) []string {
+	binaryEnvMu.RLock()
+	extra := binaryEnv[name]
+	binaryEnvMu.RUnlock()
+	if extra == nil {
+		return nil
+	}
+	return extra()
+}
 
 // Options describes the runtime envelope for an external command.
 type Options struct {
@@ -114,6 +149,8 @@ func (r *Runner) Command(ctx context.Context, opts Options, name string, args ..
 	}
 	if len(opts.Env) > 0 {
 		cmd.Env = opts.Env
+	} else if extra := extraEnvFor(name); len(extra) > 0 {
+		cmd.Env = append(os.Environ(), extra...)
 	}
 
 	return &ProcessCmd{
