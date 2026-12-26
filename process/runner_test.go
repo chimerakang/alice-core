@@ -252,3 +252,41 @@ func TestLogHelpers(t *testing.T) {
 		t.Errorf("generated correlation IDs = %q, %q; want distinct 8-char values", a, b)
 	}
 }
+
+func TestSetBinaryEnv_ReachesOnlyTheNamedBinary(t *testing.T) {
+	t.Setenv("ALICE_TEST_INHERITED", "kept")
+	calls := 0
+	SetBinaryEnv("sh", func() []string {
+		calls++
+		return []string{"ALICE_TEST_SECRET=for-sh"}
+	})
+	t.Cleanup(func() { SetBinaryEnv("sh", nil) })
+	show := "echo ${ALICE_TEST_SECRET:-none} ${ALICE_TEST_INHERITED:-none}"
+
+	out, err := RunOutput(context.Background(), Options{}, "sh", "-c", show)
+	if err != nil || strings.TrimSpace(string(out)) != "for-sh kept" {
+		t.Fatalf("named binary: out = %q, err = %v", out, err)
+	}
+	// Another binary gets nothing, and the provider is not asked.
+	before := calls
+	out, err = RunOutput(context.Background(), Options{}, "bash", "-c", show)
+	if err != nil || strings.TrimSpace(string(out)) != "none kept" || calls != before {
+		t.Fatalf("other binary: out = %q, err = %v, provider calls %d -> %d", out, err, before, calls)
+	}
+	// An explicit environment is used as given.
+	out, err = RunOutput(context.Background(), Options{Env: []string{"PATH=" + os.Getenv("PATH")}}, "sh", "-c", show)
+	if err != nil || strings.TrimSpace(string(out)) != "none none" {
+		t.Fatalf("explicit env: out = %q, err = %v", out, err)
+	}
+	// A provider with nothing to add leaves the environment inherited.
+	SetBinaryEnv("sh", func() []string { return nil })
+	out, err = RunOutput(context.Background(), Options{}, "sh", "-c", show)
+	if err != nil || strings.TrimSpace(string(out)) != "none kept" {
+		t.Fatalf("empty provider: out = %q, err = %v", out, err)
+	}
+	SetBinaryEnv("sh", nil)
+	out, err = RunOutput(context.Background(), Options{}, "sh", "-c", show)
+	if err != nil || strings.TrimSpace(string(out)) != "none kept" {
+		t.Fatalf("removed provider: out = %q, err = %v", out, err)
+	}
+}
