@@ -186,6 +186,10 @@ store.CreateTask(ctx, fleet.NewTask{ProjectID: project.ID, Goal: "...", Priority
 sched.Kick() // look at the queue now instead of at the next poll
 ```
 
+A project runs `MaxConcurrent` tasks at once, but a task that has finished and waits on the owner holds no slot, so the next one starts from the default branch without the first one's work. Set `Project.Serial` to make the project's ship tasks wait for each other's result: while one is `review_ready` or `needs_decision`, no queued ship task of that project starts. It is off by default, and a scout neither holds nor waits. `Store.SerialHold` says which task a queued one waits on.
+
+In `direct-pr` mode a task is done once its pull request is open, so a serial project's next task starts before that pull request merges unless `Deliverer.DirectPRDoneOnMerge` is set (see below).
+
 After the agent finishes, `fleet.Verifier` runs the project's `VerifyCommands` in the task's worktree and judges by exit code alone. A failure is sent back to the same agent session with the failing command and its output, up to `MaxRetries` times, then the task becomes `needs_decision`. A scout is checked for a non-empty report and an untouched checkout. Every check is stored in `fleet_verifications`.
 
 A verified ship task is then delivered as far as its trust mode allows. Set `Scheduler.Deliverer` to have this happen automatically:
