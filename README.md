@@ -229,7 +229,8 @@ go rec.Run(ctx)
 | What happened on GitHub | A `review_ready` task | A `needs_decision` task |
 |---|---|---|
 | its pull request was merged | `done` | `done` |
-| its pull request was closed without merging | `needs_decision` | unchanged |
+| its pull request was closed without merging, its issue still open (or it has none) | `needs_decision` | unchanged |
+| its pull request was closed without merging, and its issue was closed | `cancelled` | `cancelled` |
 | no open pull request, and its issue was closed | `cancelled` | `cancelled` |
 
 Queued, running and verifying tasks are never touched, nor is any checkout or branch. When GitHub cannot be reached nothing changes. Each change is written to the task's event log as `reconcile.applied`.

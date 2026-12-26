@@ -123,9 +123,6 @@ func TestReconciler_MergedPullRequestFinishesTheTask(t *testing.T) {
 func TestReconciler_ClosedPullRequestAsksTheOwner(t *testing.T) {
 	e := newReconcileEnv(t)
 	e.prs.states[7] = PullRequestClosed
-	// A closed issue must not turn this into a cancellation: the pull
-	// request is what the task was waiting on.
-	e.issues.state = "CLOSED"
 	ready := e.waiting(StatusReviewReady, 42, 7)
 	blocked := e.waiting(StatusNeedsDecision, 43, 7)
 
@@ -145,6 +142,53 @@ func TestReconciler_ClosedPullRequestAsksTheOwner(t *testing.T) {
 	}
 	if n := e.reconciledEvents(ready.ID); n != 1 {
 		t.Errorf("reconcile events = %d, want 1", n)
+	}
+}
+
+func TestReconciler_ClosedPullRequestAndClosedIssueCancelTheTask(t *testing.T) {
+	for _, from := range []Status{StatusReviewReady, StatusNeedsDecision} {
+		t.Run(string(from), func(t *testing.T) {
+			e := newReconcileEnv(t)
+			e.prs.states[7] = PullRequestClosed
+			e.issues.state = "CLOSED"
+			task := e.waiting(from, 42, 7)
+			// No issue behind it: a closed pull request alone is not enough.
+			manual := e.waiting(StatusNeedsDecision, 0, 7)
+
+			got := e.scan()
+			if len(got) != 1 || got[0].TaskID != task.ID || got[0].From != from || got[0].To != StatusCancelled {
+				t.Fatalf("reconciliations = %+v", got)
+			}
+			want := "pull request #7 was closed without merging and issue #42 was closed outside the fleet"
+			if after := e.get(task.ID); after.Status != StatusCancelled || after.StatusReason != want {
+				t.Fatalf("task = %s (%s)", after.Status, after.StatusReason)
+			}
+			if after := e.get(manual.ID); after.Status != StatusNeedsDecision {
+				t.Errorf("a task with no issue must be left to the owner: %s", after.Status)
+			}
+			if again := e.scan(); len(again) != 0 {
+				t.Errorf("second pass = %+v", again)
+			}
+			if n := e.reconciledEvents(task.ID); n != 1 {
+				t.Errorf("reconcile events = %d, want 1", n)
+			}
+		})
+	}
+}
+
+func TestReconciler_ClosedPullRequestWithUnreadableIssueIsNotCancelled(t *testing.T) {
+	e := newReconcileEnv(t)
+	e.prs.states[7] = PullRequestClosed
+	e.issues.fetchErr = errors.New("gh: timeout")
+	ready := e.waiting(StatusReviewReady, 42, 7)
+	blocked := e.waiting(StatusNeedsDecision, 43, 7)
+
+	got := e.scan()
+	if len(got) != 1 || got[0].TaskID != ready.ID || got[0].To != StatusNeedsDecision {
+		t.Fatalf("reconciliations = %+v", got)
+	}
+	if after := e.get(blocked.ID); after.Status != StatusNeedsDecision {
+		t.Errorf("task = %s", after.Status)
 	}
 }
 
