@@ -70,7 +70,9 @@ type Reconciliation struct {
 //
 //   - Its pull request was merged: the task becomes done.
 //   - Its pull request was closed without merging: a review_ready task
-//     becomes needs_decision, since there is nothing left to approve.
+//     becomes needs_decision, since there is nothing left to approve. If
+//     the issue it was dispatched from is closed too, the task becomes
+//     cancelled instead: there is nothing left to decide either.
 //   - It has no open pull request and the issue it was dispatched from is
 //     closed: the task becomes cancelled.
 //
@@ -162,6 +164,11 @@ func (r *Reconciler) verdict(ctx context.Context, project Project, task Task) (S
 		case PullRequestMerged:
 			return StatusDone, fmt.Sprintf("pull request #%d was merged outside the fleet", task.PRNumber), true
 		case PullRequestClosed:
+			// With the issue closed as well there is nothing left to
+			// decide: no change to approve and no work to ask for again.
+			if r.issueClosed(ctx, project, task) {
+				return StatusCancelled, fmt.Sprintf("pull request #%d was closed without merging and issue #%d was closed outside the fleet", task.PRNumber, task.Source.IssueNumber), true
+			}
 			if task.Status == StatusReviewReady {
 				return StatusNeedsDecision, fmt.Sprintf("pull request #%d was closed without merging", task.PRNumber), true
 			}
@@ -172,16 +179,20 @@ func (r *Reconciler) verdict(ctx context.Context, project Project, task Task) (S
 			return "", "", false
 		}
 	}
-	if task.Source.Kind == SourceIssue && task.Source.IssueNumber > 0 {
-		issue, err := r.issues().Fetch(ctx, project.RepoPath, task.Source.IssueNumber)
-		if err != nil || issue == nil {
-			return "", "", false
-		}
-		if strings.EqualFold(strings.TrimSpace(issue.State), "closed") {
-			return StatusCancelled, fmt.Sprintf("issue #%d was closed outside the fleet", task.Source.IssueNumber), true
-		}
+	if r.issueClosed(ctx, project, task) {
+		return StatusCancelled, fmt.Sprintf("issue #%d was closed outside the fleet", task.Source.IssueNumber), true
 	}
 	return "", "", false
+}
+
+// issueClosed reports whether the task came from an issue that is now
+// closed. An issue that cannot be read counts as not closed.
+func (r *Reconciler) issueClosed(ctx context.Context, project Project, task Task) bool {
+	if task.Source.Kind != SourceIssue || task.Source.IssueNumber <= 0 {
+		return false
+	}
+	issue, err := r.issues().Fetch(ctx, project.RepoPath, task.Source.IssueNumber)
+	return err == nil && issue != nil && strings.EqualFold(strings.TrimSpace(issue.State), "closed")
 }
 
 // apply moves the task and records why. A needs_decision task cannot become
