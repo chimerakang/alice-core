@@ -231,6 +231,11 @@ func (s *Scheduler) Tick(ctx context.Context) ([]string, error) {
 		if perProject[task.ProjectID] >= project.MaxConcurrent {
 			continue
 		}
+		// In a serial project a ship task waits while an earlier one is
+		// still with the owner.
+		if _, held, err := s.Store.serialHold(ctx, project, task); err != nil || held {
+			continue
+		}
 		// A task past a spending limit waits in the queue; the owner is
 		// told once per limit per day.
 		if over, err := budget.admit(ctx, task, project); err != nil {

@@ -35,10 +35,10 @@ func (s *Store) RegisterProject(ctx context.Context, p Project) (Project, error)
 	err = s.inTx(ctx, func(tx querier) error {
 		_, err := tx.ExecContext(ctx, `INSERT INTO fleet_projects
 			(id, name, repo_path, remote, default_branch, trust_mode, verify_commands,
-			 max_concurrent, branch_prefix, budget, created_at, updated_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			 max_concurrent, branch_prefix, budget, serial, created_at, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			p.ID, p.Name, p.RepoPath, p.Remote, p.DefaultBranch, string(p.TrustMode), string(commands),
-			p.MaxConcurrent, p.BranchPrefix, string(budget), toMillis(now), toMillis(now))
+			p.MaxConcurrent, p.BranchPrefix, string(budget), p.Serial, toMillis(now), toMillis(now))
 		if isUniqueViolation(err) {
 			return fmt.Errorf("%w: %s (%s)", ErrProjectExists, p.ID, p.RepoPath)
 		}
@@ -71,7 +71,7 @@ func (s *Store) prepareProject(ctx context.Context, p *Project) error {
 }
 
 const projectColumns = `id, name, repo_path, remote, default_branch, trust_mode, verify_commands,
-	max_concurrent, branch_prefix, budget, created_at, updated_at`
+	max_concurrent, branch_prefix, budget, serial, created_at, updated_at`
 
 func scanProject(row interface{ Scan(...any) error }) (Project, error) {
 	var (
@@ -80,7 +80,7 @@ func scanProject(row interface{ Scan(...any) error }) (Project, error) {
 		created, updated        int64
 	)
 	err := row.Scan(&p.ID, &p.Name, &p.RepoPath, &p.Remote, &p.DefaultBranch, &trust, &commands,
-		&p.MaxConcurrent, &p.BranchPrefix, &budget, &created, &updated)
+		&p.MaxConcurrent, &p.BranchPrefix, &budget, &p.Serial, &created, &updated)
 	if err != nil {
 		return Project{}, err
 	}
@@ -222,10 +222,10 @@ func (s *Store) UpdateProject(ctx context.Context, id string, change func(*Proje
 		}
 		res, err := tx.ExecContext(ctx, `UPDATE fleet_projects SET
 			name = ?, repo_path = ?, remote = ?, default_branch = ?, trust_mode = ?,
-			verify_commands = ?, max_concurrent = ?, branch_prefix = ?, budget = ?, updated_at = ?
+			verify_commands = ?, max_concurrent = ?, branch_prefix = ?, budget = ?, serial = ?, updated_at = ?
 			WHERE id = ?`,
 			updated.Name, updated.RepoPath, updated.Remote, updated.DefaultBranch, string(updated.TrustMode),
-			string(commands), updated.MaxConcurrent, updated.BranchPrefix, string(budget), toMillis(now), id)
+			string(commands), updated.MaxConcurrent, updated.BranchPrefix, string(budget), updated.Serial, toMillis(now), id)
 		if isUniqueViolation(err) {
 			return fmt.Errorf("%w: %s", ErrProjectExists, updated.RepoPath)
 		}
@@ -351,4 +351,48 @@ func replaceBindings(ctx context.Context, tx querier, projectID string, bindings
 		}
 	}
 	return nil
+}
+
+// SerialHold reports the task that holds a queued ship task back in a
+// project with Serial set: the project's oldest other ship task that waits
+// on the owner, in review or for a decision. Until that one lands or is
+// given up, the next would start from a base without its work.
+//
+// It holds nothing in a project without Serial, and never a scout, which
+// changes nothing, or a task that is not queued.
+func (s *Store) SerialHold(ctx context.Context, task Task) (Task, bool, error) {
+	if task.Status != StatusQueued || task.Shape != ShapeShip {
+		return Task{}, false, nil
+	}
+	project, err := s.GetProject(ctx, task.ProjectID)
+	if err != nil {
+		return Task{}, false, err
+	}
+	return s.serialHold(ctx, project, task)
+}
+
+func (s *Store) serialHold(ctx context.Context, project Project, task Task) (Task, bool, error) {
+	if !project.Serial || task.Status != StatusQueued || task.Shape != ShapeShip {
+		return Task{}, false, nil
+	}
+	waiting, err := s.ListTasks(ctx, TaskFilter{
+		ProjectID: project.ID, Statuses: []Status{StatusReviewReady, StatusNeedsDecision}, Order: QueueOrder,
+	})
+	if err != nil {
+		return Task{}, false, err
+	}
+	var held *Task
+	for i := range waiting {
+		w := &waiting[i]
+		if w.ID == task.ID || w.Shape != ShapeShip {
+			continue
+		}
+		if held == nil || w.CreatedAt.Before(held.CreatedAt) {
+			held = w
+		}
+	}
+	if held == nil {
+		return Task{}, false, nil
+	}
+	return *held, true, nil
 }
