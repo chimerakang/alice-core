@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -578,7 +579,7 @@ func (r *Runner) buildArgs(task Task, sessionID, prompt string) []string {
 
 const scoutPreamble = `You are investigating, not changing anything. You have read-only tools and must not attempt to modify files, run commands, or push.
 
-Your final message is the deliverable: it is saved verbatim as report.md. Write it as a complete, self-contained Markdown report with your findings, the evidence for them (file paths and line numbers), and what you recommend. Do not end with a question.
+Your final message is the deliverable: it is saved as report.md. Write it as a complete, self-contained Markdown report with your findings, the evidence for them (file paths and line numbers), and what you recommend. Give file paths relative to the repository root, not absolute ones. Do not end with a question.
 
 Investigate:
 
@@ -622,10 +623,33 @@ func (r *Runner) writeReport(task Task, text string) (string, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return "", err
 	}
-	if err := os.WriteFile(path, []byte(text+"\n"), 0o644); err != nil {
+	if err := os.WriteFile(path, []byte(repoRelativePaths(text, task.WorktreePath)+"\n"), 0o644); err != nil {
 		return "", err
 	}
 	return path, nil
+}
+
+// repoRelativePaths rewrites paths inside the task's checkout as paths
+// relative to the repository root. An agent tends to cite files by the
+// absolute path it sees, which names a checkout that is removed later and
+// shows the host's directory layout to whoever the report is passed on to.
+// The agent is asked for relative paths; this is for when it does not comply.
+func repoRelativePaths(text, checkout string) string {
+	checkout = strings.TrimRight(strings.TrimSpace(checkout), string(filepath.Separator))
+	if checkout == "" || checkout == string(filepath.Separator) {
+		return text
+	}
+	roots := []string{checkout}
+	// The agent may see the checkout through its resolved path.
+	if resolved, err := filepath.EvalSymlinks(checkout); err == nil && resolved != checkout {
+		roots = append(roots, resolved)
+	}
+	// Longest first, so a root that contains another is not cut short.
+	sort.Slice(roots, func(i, j int) bool { return len(roots[i]) > len(roots[j]) })
+	for _, root := range roots {
+		text = strings.ReplaceAll(text, root+string(filepath.Separator), "")
+	}
+	return text
 }
 
 // ── stream handling ──────────────────────────────────────────────────────────
