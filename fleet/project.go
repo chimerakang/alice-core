@@ -83,6 +83,12 @@ type Project struct {
 	VerifyCommands []string
 	// MaxConcurrent caps how many of this project's tasks run at once.
 	MaxConcurrent int
+	// Serial makes the project's ship tasks wait for each other's result:
+	// while one of them waits on the owner, in review or for a decision, no
+	// queued ship task of the project starts. See Store.SerialHold. Off by
+	// default: a task then starts as soon as a slot is free, from a base
+	// that lacks whatever earlier tasks have not landed yet.
+	Serial bool
 	// BranchPrefix is prepended to task IDs to form branch names.
 	BranchPrefix string
 	// Budget holds the project's own spending limits. A zero limit means
