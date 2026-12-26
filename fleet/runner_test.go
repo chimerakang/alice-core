@@ -930,3 +930,57 @@ func TestTailBuffer(t *testing.T) {
 		t.Fatalf("tail = %q, want the last 5 bytes", got)
 	}
 }
+
+func TestRepoRelativePaths(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "worktrees", "app", "abc123")
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	resolved, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := "See [the doc](" + root + "/docs/POC.md:6) and `" + resolved + "/src/app.py:129`.\n" +
+		"Another checkout stays: " + root + "-other/file.go and /etc/hosts."
+	want := "See [the doc](docs/POC.md:6) and `src/app.py:129`.\n" +
+		"Another checkout stays: " + root + "-other/file.go and /etc/hosts."
+	if got := repoRelativePaths(in, root); got != want {
+		t.Errorf("got\n%s\nwant\n%s", got, want)
+	}
+	// A trailing separator on the checkout path changes nothing.
+	if got := repoRelativePaths(in, root+string(filepath.Separator)); got != want {
+		t.Errorf("with trailing separator:\n%s", got)
+	}
+	for _, checkout := range []string{"", "  ", string(filepath.Separator)} {
+		if got := repoRelativePaths(in, checkout); got != in {
+			t.Errorf("checkout %q must leave the text alone:\n%s", checkout, got)
+		}
+	}
+}
+
+// A scout that cites files by the absolute path of its checkout gets a
+// report with paths relative to the repository.
+func TestRun_ScoutReportUsesRepoRelativePaths(t *testing.T) {
+	e := newRunnerEnv(t)
+	task := e.task(NewTask{Shape: ShapeScout, Goal: "Why is CI slow?"})
+	checkout, err := e.runner.Worktrees.Path("app", task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.script(lineInit, `{"type":"result","subtype":"success","result":"Slow step: `+checkout+`/ci.yml:42","session_id":"sess-1","total_cost_usd":0.05}`)
+
+	res := e.run(task.ID, RunOptions{})
+	if res.Outcome != OutcomeFinished {
+		t.Fatalf("result = %+v", res)
+	}
+	if res.Task.WorktreePath != checkout {
+		t.Fatalf("checkout = %q, test assumed %q", res.Task.WorktreePath, checkout)
+	}
+	body, err := os.ReadFile(res.ReportPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "Slow step: ci.yml:42\n"; string(body) != want {
+		t.Errorf("report = %q, want %q", body, want)
+	}
+}

@@ -19,7 +19,7 @@ func (r *Runner) codexScoutArgs(task Task, opts RunOptions) []string {
 		args = append(args, "--model", model)
 	}
 	goal := firstNonEmpty(strings.TrimSpace(opts.Instruction), task.Goal)
-	return append(args, "--", "Investigate the checked-out repository using read-only shell commands. Do not modify files or contact external services. Write a self-contained final report with file and line references. Fleet saves your final answer as report.md.\n\n"+goal)
+	return append(args, "--", "Investigate the checked-out repository using read-only shell commands. Do not modify files or contact external services. Write a self-contained final report with file and line references, giving file paths relative to the repository root. Fleet saves your final answer as report.md.\n\n"+goal)
 }
 
 // A Scout's last agent message is its report, but only a completed turn may
