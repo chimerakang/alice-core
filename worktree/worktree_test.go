@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 var ctx = context.Background()
@@ -482,5 +483,154 @@ func TestWorktreesAreIsolated(t *testing.T) {
 	}
 	if got := gitT(t, repo, "show", "main:README.md"); got != "hello" {
 		t.Errorf("main must be untouched, got %q", got)
+	}
+}
+
+// stallAdds makes every `git worktree add` in repo hang after the files are
+// checked out, the way a slow disk makes it outlive its time limit: the
+// directory, the registration and the branch exist when it is killed.
+func stallAdds(t *testing.T, repo string) {
+	t.Helper()
+	hook := filepath.Join(repo, ".git", "hooks", "post-checkout")
+	if err := os.MkdirAll(filepath.Dir(hook), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(hook, []byte("#!/bin/sh\nsleep 30\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Remove(hook) })
+}
+
+func registered(t *testing.T, repo, path string) bool {
+	t.Helper()
+	list, err := List(context.Background(), repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, wt := range list {
+		if samePath(wt.Path, path) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestCreate_InterruptedLeavesNothingAndCanBeRetried(t *testing.T) {
+	ctx := context.Background()
+	repo := newRepo(t)
+	path := filepath.Join(t.TempDir(), "wt")
+	stallAdds(t, repo)
+
+	_, err := Layout{AddTimeout: 500 * time.Millisecond}.Create(ctx, repo, path, "task-1", "")
+	if err == nil {
+		t.Fatal("an add that outlives its limit must fail")
+	}
+	if exists(path) || registered(t, repo, path) || branchExists(ctx, repo, "task-1") {
+		t.Fatalf("leftovers after an interrupted add: dir=%v registered=%v branch=%v",
+			exists(path), registered(t, repo, path), branchExists(ctx, repo, "task-1"))
+	}
+
+	// With the stall gone the same call succeeds and the checkout is whole.
+	if err := os.Remove(filepath.Join(repo, ".git", "hooks", "post-checkout")); err != nil {
+		t.Fatal(err)
+	}
+	wt, err := Layout{}.Create(ctx, repo, path, "task-1", "")
+	if err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	if wt.Branch != "task-1" || !exists(filepath.Join(path, "README.md")) {
+		t.Fatalf("retry gave %+v", wt)
+	}
+	if dirty, err := IsDirty(ctx, path); err != nil || dirty {
+		t.Fatalf("a fresh checkout must be clean: dirty=%v err=%v", dirty, err)
+	}
+}
+
+func TestCreate_CancelledContextLeavesNothing(t *testing.T) {
+	repo := newRepo(t)
+	path := filepath.Join(t.TempDir(), "wt")
+	stallAdds(t, repo)
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+
+	if _, err := Create(ctx, repo, path, "task-1", ""); err == nil {
+		t.Fatal("a cancelled add must fail")
+	}
+	bg := context.Background()
+	if exists(path) || registered(t, repo, path) || branchExists(bg, repo, "task-1") {
+		t.Fatal("a cancelled add left something behind")
+	}
+}
+
+func TestAttach_InterruptedKeepsTheBranch(t *testing.T) {
+	ctx := context.Background()
+	repo := newRepo(t)
+	gitT(t, repo, "branch", "kept")
+	path := filepath.Join(t.TempDir(), "wt")
+	stallAdds(t, repo)
+
+	if _, err := (Layout{AddTimeout: 500 * time.Millisecond}).Attach(ctx, repo, path, "kept"); err == nil {
+		t.Fatal("an attach that outlives its limit must fail")
+	}
+	if exists(path) || registered(t, repo, path) {
+		t.Fatal("an interrupted attach left its checkout behind")
+	}
+	if !branchExists(ctx, repo, "kept") {
+		t.Fatal("the branch was there before the attach and must stay")
+	}
+}
+
+func TestDiscard(t *testing.T) {
+	ctx := context.Background()
+	repo := newRepo(t)
+	root := t.TempDir()
+
+	// Nothing there: nothing removed, no error.
+	if removed, err := Discard(ctx, repo, filepath.Join(root, "none"), "none", "main"); err != nil || removed {
+		t.Fatalf("nothing to discard: removed=%v err=%v", removed, err)
+	}
+
+	// A leftover made the way an old interrupted add left it: registered,
+	// with its branch, and missing files.
+	left := filepath.Join(root, "left")
+	gitT(t, repo, "worktree", "add", "-q", "-b", "left", left)
+	gitT(t, repo, "worktree", "lock", left)
+	if err := os.Remove(filepath.Join(left, "README.md")); err != nil {
+		t.Fatal(err)
+	}
+	if removed, err := Discard(ctx, repo, left, "left", "main"); err != nil || !removed {
+		t.Fatalf("discard a leftover: removed=%v err=%v", removed, err)
+	}
+	if exists(left) || registered(t, repo, left) || branchExists(ctx, repo, "left") {
+		t.Fatal("the leftover was not fully removed")
+	}
+
+	// A branch with a commit of its own is somebody's work: refuse, keep all.
+	work := filepath.Join(root, "work")
+	gitT(t, repo, "worktree", "add", "-q", "-b", "work", work)
+	writeFile(t, filepath.Join(work, "new.txt"), "work\n")
+	gitT(t, work, "add", ".")
+	gitT(t, work, "commit", "-q", "-m", "work")
+	if removed, err := Discard(ctx, repo, work, "work", "main"); !errors.Is(err, ErrBranchExists) || removed {
+		t.Fatalf("a branch with commits: removed=%v err=%v", removed, err)
+	}
+	if !exists(filepath.Join(work, "new.txt")) || !branchExists(ctx, repo, "work") {
+		t.Fatal("a refused discard must leave the checkout and the branch")
+	}
+
+	// The main working tree is never removed.
+	if _, err := Discard(ctx, repo, repo, "", "main"); !errors.Is(err, ErrMainWorktree) {
+		t.Fatalf("main worktree: %v", err)
+	}
+}
+
+func TestMeaningfulOutput(t *testing.T) {
+	out := "Preparing worktree (new branch 'x')\nUpdating files:  10% (1/10)\rUpdating files:  45% (4/10)\rUpdating files:  57% (5/10)\r"
+	want := "Preparing worktree (new branch 'x')\nUpdating files:  57% (5/10)"
+	if got := meaningfulOutput([]byte(out)); got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+	if got := meaningfulOutput([]byte("  fatal: bad\n")); got != "fatal: bad" {
+		t.Fatalf("plain output changed: %q", got)
 	}
 }

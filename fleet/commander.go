@@ -371,9 +371,36 @@ func (c *Commander) discard(ctx context.Context, actor Actor, taskID string) (Ta
 		default:
 			return task, fmt.Errorf("fleet: remove checkout of task %s: %w", taskID, err)
 		}
+	} else if task.Branch == "" {
+		// A task that failed while its checkout was being made recorded
+		// neither path nor branch, but the attempt may have left both.
+		// They are found where the runner would have put them.
+		var err error
+		if removed, err = c.discardUnrecorded(ctx, task); err != nil {
+			return task, fmt.Errorf("fleet: remove leftover checkout of task %s: %w", taskID, err)
+		}
 	}
 	_, _ = c.Store.AppendEvent(ctx, taskID, EventDiscarded, map[string]any{"by": actor.ID, "checkout_removed": removed})
 	return task, nil
+}
+
+// discardUnrecorded removes the checkout and branch a task would have had,
+// when it never recorded them. It reports whether anything was removed.
+func (c *Commander) discardUnrecorded(ctx context.Context, task Task) (bool, error) {
+	runner := c.runner()
+	if runner == nil {
+		return false, nil
+	}
+	project, err := c.Store.GetProject(ctx, task.ProjectID)
+	if err != nil {
+		return false, err
+	}
+	path, err := runner.Worktrees.Path(project.ID, task.ID)
+	if err != nil {
+		// No layout to look in.
+		return false, nil
+	}
+	return worktree.Discard(ctx, project.RepoPath, path, project.BranchName(task.ID), baseRef(ctx, project))
 }
 
 // ── queries ──────────────────────────────────────────────────────────────────
