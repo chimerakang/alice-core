@@ -186,6 +186,8 @@ store.CreateTask(ctx, fleet.NewTask{ProjectID: project.ID, Goal: "...", Priority
 sched.Kick() // look at the queue now instead of at the next poll
 ```
 
+A new task's branch starts from the project's target branch as the remote has it: the runner fetches that one branch first (no local branch moves, no tags), then compares the local branch with its remote-tracking one. Behind, the remote one is used; ahead, the local one, which keeps unpushed commits; diverged, the local one in `local-only` mode and the remote one otherwise. A failed fetch does not stop the task: it starts from the refs the repository has. The choice is recorded on the task as a `workspace.base` event (ref, commit, relation, whether the fetch worked). `Runner.NoBaseFetch` skips the fetch and `Runner.BaseFetchTimeout` bounds it. A project with no remote starts from its local branch, as before.
+
 A project runs `MaxConcurrent` tasks at once, but a task that has finished and waits on the owner holds no slot, so the next one starts from the default branch without the first one's work. Set `Project.Serial` to make the project's ship tasks wait for each other's result: while one is `review_ready` or `needs_decision`, no queued ship task of that project starts. It is off by default, and a scout neither holds nor waits. `Store.SerialHold` says which task a queued one waits on.
 
 In `direct-pr` mode a task is done once its pull request is open, so a serial project's next task starts before that pull request merges unless `Deliverer.DirectPRDoneOnMerge` is set (see below).
