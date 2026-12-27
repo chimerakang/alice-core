@@ -256,6 +256,11 @@ type Usage struct {
 	InputTokens  int64
 	OutputTokens int64
 	CostUSD      float64
+	// UnpricedTokens is the part of the tokens that came with no cost: a
+	// backend that reports token counts and no amount, such as a Codex
+	// scout on a subscription. It is read from the ledger and ignored when
+	// usage is recorded.
+	UnpricedTokens int64
 }
 
 // EventStatus is the event type recorded for every status transition.

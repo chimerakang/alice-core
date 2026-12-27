@@ -23,6 +23,9 @@ func TestLimit(t *testing.T) {
 		{"cost exceeded", Limit{CostUSD: 5}, Usage{CostUSD: 7.25}, true, "$7.25 spent of a $5.00 limit"},
 		{"tokens count input plus output", Limit{Tokens: 1000}, Usage{InputTokens: 600, OutputTokens: 400}, true, "1000 tokens used of a 1000 limit"},
 		{"only the limited dimension counts", Limit{Tokens: 1000}, Usage{InputTokens: 10, CostUSD: 999}, false, ""},
+		{"unpriced tokens have their own limit", Limit{UnpricedTokens: 1000}, Usage{InputTokens: 900, OutputTokens: 100, UnpricedTokens: 1000}, true, "1000 unpriced tokens used of a 1000 limit"},
+		{"priced tokens do not count as unpriced", Limit{UnpricedTokens: 1000}, Usage{InputTokens: 5000, CostUSD: 3}, false, ""},
+		{"a cost limit cannot see unpriced usage", Limit{CostUSD: 1}, Usage{InputTokens: 1 << 30, UnpricedTokens: 1 << 30}, false, ""},
 		{"cost is reported before tokens", Limit{CostUSD: 1, Tokens: 10}, Usage{InputTokens: 50, CostUSD: 2}, true, "$2.00 spent of a $1.00 limit"},
 	}
 	for _, tc := range cases {
@@ -41,7 +44,7 @@ func TestLimit(t *testing.T) {
 	if got := (Limit{Tokens: 5}).or(fallback); got != (Limit{Tokens: 5}) {
 		t.Errorf("a set limit must win whole, got %+v", got)
 	}
-	if !(Limit{}).IsZero() || (Limit{Tokens: 1}).IsZero() {
+	if !(Limit{}).IsZero() || (Limit{Tokens: 1}).IsZero() || (Limit{UnpricedTokens: 1}).IsZero() {
 		t.Error("IsZero is wrong")
 	}
 }
@@ -107,6 +110,17 @@ func TestUsageLedger(t *testing.T) {
 		t.Errorf("missing task: %v", err)
 	}
 	check("a refused increment leaves no ledger row", "", time.Time{}, Usage{InputTokens: 700, OutputTokens: 70, CostUSD: 7})
+
+	// Rows with no cost are also totalled apart, whatever the caller says.
+	add(b.ID, Usage{InputTokens: 1000, OutputTokens: 5, UnpricedTokens: 99})
+	check("unpriced, fleet", "", midnight, Usage{InputTokens: 1600, OutputTokens: 65, CostUSD: 6, UnpricedTokens: 1005})
+	check("unpriced, another project", "app", midnight, Usage{InputTokens: 200, OutputTokens: 20, CostUSD: 2})
+	if got, err := store.taskUnpricedTokens(ctx, b.ID); err != nil || got != 1005 {
+		t.Errorf("task b unpriced = %d, %v; want 1005", got, err)
+	}
+	if got, err := store.taskUnpricedTokens(ctx, a.ID); err != nil || got != 0 {
+		t.Errorf("task a unpriced = %d, %v; want 0", got, err)
+	}
 }
 
 func TestProjectBudget_StoredAndValidated(t *testing.T) {
@@ -191,6 +205,12 @@ func TestRun_BudgetScopes(t *testing.T) {
 		{"project's own daily limit overrides the default", Budget{ProjectDaily: Limit{CostUSD: 100}},
 			ProjectBudget{Daily: Limit{CostUSD: 2}}, "sibling", Usage{CostUSD: 2}, BudgetScopeProject},
 		{"fleet daily limit counts every project", Budget{Daily: Limit{CostUSD: 3}}, ProjectBudget{}, "elsewhere", Usage{CostUSD: 4}, BudgetScopeFleet},
+		{"unpriced task limit", Budget{Task: Limit{UnpricedTokens: 1000}}, ProjectBudget{}, "self", Usage{InputTokens: 990, OutputTokens: 10}, BudgetScopeTask},
+		{"unpriced task limit ignores priced tokens", Budget{Task: Limit{UnpricedTokens: 1000}}, ProjectBudget{}, "self", Usage{InputTokens: 9000, CostUSD: 1}, ""},
+		{"unpriced project daily limit", Budget{ProjectDaily: Limit{UnpricedTokens: 1000}}, ProjectBudget{}, "sibling", Usage{InputTokens: 1000}, BudgetScopeProject},
+		{"unpriced fleet daily limit", Budget{Daily: Limit{UnpricedTokens: 1000}}, ProjectBudget{}, "elsewhere", Usage{InputTokens: 1500}, BudgetScopeFleet},
+		{"unpriced fleet daily limit ignores priced tokens", Budget{Daily: Limit{UnpricedTokens: 1000}}, ProjectBudget{}, "elsewhere", Usage{InputTokens: 1500, CostUSD: 2}, ""},
+		{"a dollar limit lets unpriced usage through", Budget{Task: Limit{CostUSD: 1}, Daily: Limit{CostUSD: 1}}, ProjectBudget{}, "self", Usage{InputTokens: 1 << 30}, ""},
 		{"the narrowest scope is reported first", Budget{Task: Limit{CostUSD: 1}, Daily: Limit{CostUSD: 1}}, ProjectBudget{}, "self", Usage{CostUSD: 2}, BudgetScopeTask},
 	}
 	for _, tc := range cases {
