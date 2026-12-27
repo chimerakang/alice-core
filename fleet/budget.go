@@ -13,10 +13,14 @@ type Limit struct {
 	CostUSD float64 `json:"cost_usd,omitempty"`
 	// Tokens is the most input plus output tokens that may be used.
 	Tokens int64 `json:"tokens,omitempty"`
+	// UnpricedTokens is the most tokens that may be used without a cost
+	// being reported for them. CostUSD cannot see such usage, because its
+	// amount is zero; this is the limit that does.
+	UnpricedTokens int64 `json:"unpriced_tokens,omitempty"`
 }
 
 // IsZero reports whether the limit limits nothing.
-func (l Limit) IsZero() bool { return l.CostUSD <= 0 && l.Tokens <= 0 }
+func (l Limit) IsZero() bool { return l.CostUSD <= 0 && l.Tokens <= 0 && l.UnpricedTokens <= 0 }
 
 // exceededBy says whether usage has reached the limit, and how. Reaching a
 // limit counts as exceeding it: once the cap is hit there is nothing left to
@@ -27,6 +31,9 @@ func (l Limit) exceededBy(u Usage) (string, bool) {
 	}
 	if tokens := u.InputTokens + u.OutputTokens; l.Tokens > 0 && tokens >= l.Tokens {
 		return fmt.Sprintf("%d tokens used of a %d limit", tokens, l.Tokens), true
+	}
+	if l.UnpricedTokens > 0 && u.UnpricedTokens >= l.UnpricedTokens {
+		return fmt.Sprintf("%d unpriced tokens used of a %d limit", u.UnpricedTokens, l.UnpricedTokens), true
 	}
 	return "", false
 }
@@ -187,16 +194,25 @@ func (v *budgetView) projectExceeded(ctx context.Context, project Project) (*Bud
 }
 
 // taskExceeded checks one task's own limit against its lifetime usage.
-func (v *budgetView) taskExceeded(task Task, project Project) *BudgetError {
+func (v *budgetView) taskExceeded(ctx context.Context, task Task, project Project) (*BudgetError, error) {
 	if v == nil {
-		return nil
+		return nil, nil
 	}
 	limit := task.Budget.or(project.Budget.Task.or(v.budget.Task))
 	used := Usage{InputTokens: task.InputTokens, OutputTokens: task.OutputTokens, CostUSD: task.CostUSD}
-	if detail, over := limit.exceededBy(used); over {
-		return &BudgetError{Scope: BudgetScopeTask, ProjectID: task.ProjectID, TaskID: task.ID, Detail: detail}
+	// The task row does not say which of its tokens were unpriced; the
+	// ledger does. It is read only when that is being limited.
+	if limit.UnpricedTokens > 0 && used.InputTokens+used.OutputTokens > 0 {
+		unpriced, err := v.store.taskUnpricedTokens(ctx, task.ID)
+		if err != nil {
+			return nil, err
+		}
+		used.UnpricedTokens = unpriced
 	}
-	return nil
+	if detail, over := limit.exceededBy(used); over {
+		return &BudgetError{Scope: BudgetScopeTask, ProjectID: task.ProjectID, TaskID: task.ID, Detail: detail}, nil
+	}
+	return nil, nil
 }
 
 // admit reports the first limit that stops the task from running, checking
@@ -205,8 +221,8 @@ func (v *budgetView) admit(ctx context.Context, task Task, project Project) (*Bu
 	if v == nil {
 		return nil, nil
 	}
-	if over := v.taskExceeded(task, project); over != nil {
-		return over, nil
+	if over, err := v.taskExceeded(ctx, task, project); over != nil || err != nil {
+		return over, err
 	}
 	if over, err := v.projectExceeded(ctx, project); over != nil || err != nil {
 		if over != nil {

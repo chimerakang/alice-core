@@ -51,7 +51,7 @@ func (s *Store) CreateTask(ctx context.Context, in NewTask) (Task, error) {
 	if t.ProjectID == "" {
 		return Task{}, fmt.Errorf("%w: project is required", ErrInvalidTask)
 	}
-	if t.Budget.CostUSD < 0 || t.Budget.Tokens < 0 {
+	if t.Budget.CostUSD < 0 || t.Budget.Tokens < 0 || t.Budget.UnpricedTokens < 0 {
 		return Task{}, fmt.Errorf("%w: a budget cannot be negative", ErrInvalidTask)
 	}
 	budget, err := json.Marshal(t.Budget)
@@ -445,7 +445,7 @@ func (s *Store) AddBackendUsage(ctx context.Context, taskID, backend, model stri
 // UsageSince totals the usage recorded at or after since. projectID "" totals
 // the whole fleet.
 func (s *Store) UsageSince(ctx context.Context, projectID string, since time.Time) (Usage, error) {
-	query := `SELECT COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0), COALESCE(SUM(cost_usd), 0)
+	query := `SELECT COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0), COALESCE(SUM(cost_usd), 0), ` + unpricedTokensSum + `
 		FROM fleet_usage WHERE created_at >= ?`
 	args := []any{toMillis(since)}
 	if projectID != "" {
@@ -453,10 +453,22 @@ func (s *Store) UsageSince(ctx context.Context, projectID string, since time.Tim
 		args = append(args, projectID)
 	}
 	var u Usage
-	if err := s.db.QueryRowContext(ctx, query, args...).Scan(&u.InputTokens, &u.OutputTokens, &u.CostUSD); err != nil {
+	if err := s.db.QueryRowContext(ctx, query, args...).Scan(&u.InputTokens, &u.OutputTokens, &u.CostUSD, &u.UnpricedTokens); err != nil {
 		return Usage{}, fmt.Errorf("fleet: total usage: %w", err)
 	}
 	return u, nil
+}
+
+// unpricedTokensSum totals the tokens of ledger rows that carry no cost.
+const unpricedTokensSum = `COALESCE(SUM(CASE WHEN cost_usd <= 0 THEN input_tokens + output_tokens ELSE 0 END), 0)`
+
+// taskUnpricedTokens totals the tokens one task used without a cost.
+func (s *Store) taskUnpricedTokens(ctx context.Context, taskID string) (int64, error) {
+	var tokens int64
+	if err := s.db.QueryRowContext(ctx, `SELECT `+unpricedTokensSum+` FROM fleet_usage WHERE task_id = ?`, taskID).Scan(&tokens); err != nil {
+		return 0, fmt.Errorf("fleet: unpriced usage: %w", err)
+	}
+	return tokens, nil
 }
 
 func (s *Store) updateTask(ctx context.Context, taskID, set string, args ...any) error {

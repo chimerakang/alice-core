@@ -183,6 +183,8 @@ var schema = []string{
 	)`,
 	`CREATE INDEX IF NOT EXISTS idx_fleet_usage_time
 		ON fleet_usage (created_at, project_id)`,
+	`CREATE INDEX IF NOT EXISTS idx_fleet_usage_task
+		ON fleet_usage (task_id)`,
 	// Who asked for what, and how it went.
 	`CREATE TABLE IF NOT EXISTS fleet_audit (
 		id         INTEGER PRIMARY KEY AUTOINCREMENT,
