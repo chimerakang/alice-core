@@ -194,7 +194,7 @@ func (p *Project) normalize() error {
 	}
 
 	for name, l := range map[string]Limit{"task": p.Budget.Task, "daily": p.Budget.Daily} {
-		if l.CostUSD < 0 || l.Tokens < 0 {
+		if l.CostUSD < 0 || l.Tokens < 0 || l.UnpricedTokens < 0 {
 			return fmt.Errorf("%w: the %s budget cannot be negative", ErrInvalidProject, name)
 		}
 	}
