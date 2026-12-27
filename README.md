@@ -163,7 +163,7 @@ task, err = store.Transition(ctx, task.ID, fleet.StatusRunning, "slot free")
 ```go
 runner := &fleet.Runner{
     Store:      store,
-    Worktrees:  worktree.Layout{Root: "./data/worktrees"},
+    Worktrees:  worktree.Layout{Root: "./data/worktrees"}, // AddTimeout bounds `git worktree add`; 10 minutes when unset
     ReportRoot: "./data/reports", // scout reports land here
 }
 res, err := runner.Run(ctx, task.ID, fleet.RunOptions{}) // blocks; creates the worktree if needed
@@ -255,6 +255,7 @@ cmd.Cancel(ctx, me, task.ID, "")
 cmd.Retry(ctx, me, task.ID)
 cmd.Pass(ctx, me, task.ID)     // wave a needs_decision task through to review
 cmd.Discard(ctx, me, task.ID)  // cancel and remove the checkout; the branch is kept
+                               // a task that failed before recording a checkout: what the attempt left is removed, branch included
 
 diff, err := cmd.TaskDiff(ctx, task.ID)                     // committed and uncommitted work
 events, next, more, err := cmd.TaskEvents(ctx, task.ID, 0, 50) // paged history

@@ -521,17 +521,35 @@ func (r *Runner) prepareWorkspace(ctx context.Context, project Project, task *Ta
 		branch = project.BranchName(task.ID)
 	}
 
+	if task.WorktreePath == "" && task.Branch == "" {
+		// The task never recorded a checkout, so one found at its path is
+		// what an interrupted attempt left: a registered worktree that may
+		// lack most of its files. It is removed, not reused; an agent
+		// committing in it would record every missing file as deleted.
+		// A branch of that name with no checkout is left alone: it is
+		// not ours to judge, and Create refuses it by name.
+		present, err := worktree.Present(ctx, project.RepoPath, path)
+		if err != nil {
+			return "", err
+		}
+		if present {
+			if _, err := worktree.Discard(ctx, project.RepoPath, path, branch, baseRef(ctx, project)); err != nil {
+				return "", fmt.Errorf("clear the leftover checkout: %w", err)
+			}
+		}
+	}
+
 	if _, err := worktree.IsDirty(ctx, path); err == nil {
 		// Already a working tree.
 	} else if !errors.Is(err, worktree.ErrNotWorktree) {
 		return "", err
 	} else if task.Branch != "" {
 		// The checkout is gone but its branch may still hold the work.
-		if _, err := worktree.Attach(ctx, project.RepoPath, path, branch); err != nil {
+		if _, err := r.Worktrees.Attach(ctx, project.RepoPath, path, branch); err != nil {
 			return "", err
 		}
 	} else {
-		if _, err := worktree.Create(ctx, project.RepoPath, path, branch, baseRef(ctx, project)); err != nil {
+		if _, err := r.Worktrees.Create(ctx, project.RepoPath, path, branch, baseRef(ctx, project)); err != nil {
 			return "", err
 		}
 	}
