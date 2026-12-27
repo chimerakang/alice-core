@@ -42,6 +42,12 @@ type Runner struct {
 	// CodexScoutBinary enables Codex for scouts. Ship still uses Binary.
 	CodexScoutBinary string
 	CodexScoutModel  string
+	// BaseFetchTimeout bounds reading a project's target branch from its
+	// remote before a new task branch is made. Zero uses two minutes.
+	BaseFetchTimeout time.Duration
+	// NoBaseFetch skips that read: a new task then starts from the refs
+	// the repository already has.
+	NoBaseFetch bool
 	// ScoutRoute optionally selects the backend and model per Scout.
 	ScoutRoute func(context.Context, Task, bool) (useCodex bool, model string)
 	// MatchQuotaError optionally recognizes provider-specific diagnostics from a failed run.
@@ -521,19 +527,46 @@ func (r *Runner) prepareWorkspace(ctx context.Context, project Project, task *Ta
 		branch = project.BranchName(task.ID)
 	}
 
+	if task.WorktreePath == "" && task.Branch == "" {
+		// The task never recorded a checkout, so one found at its path is
+		// what an interrupted attempt left: a registered worktree that may
+		// lack most of its files. It is removed, not reused; an agent
+		// committing in it would record every missing file as deleted.
+		// A branch of that name with no checkout is left alone: it is
+		// not ours to judge, and Create refuses it by name.
+		present, err := worktree.Present(ctx, project.RepoPath, path)
+		if err != nil {
+			return "", err
+		}
+		if present {
+			if _, err := worktree.Discard(ctx, project.RepoPath, path, branch, baseRef(ctx, project)); err != nil {
+				return "", fmt.Errorf("clear the leftover checkout: %w", err)
+			}
+		}
+	}
+
 	if _, err := worktree.IsDirty(ctx, path); err == nil {
 		// Already a working tree.
 	} else if !errors.Is(err, worktree.ErrNotWorktree) {
 		return "", err
 	} else if task.Branch != "" {
 		// The checkout is gone but its branch may still hold the work.
-		if _, err := worktree.Attach(ctx, project.RepoPath, path, branch); err != nil {
+		if _, err := r.Worktrees.Attach(ctx, project.RepoPath, path, branch); err != nil {
 			return "", err
 		}
 	} else {
-		if _, err := worktree.Create(ctx, project.RepoPath, path, branch, baseRef(ctx, project)); err != nil {
+		// A new task starts from the target branch as the remote has it
+		// now, not as the owner's local branch happened to be left.
+		fetched, fetchErr := r.fetchBase(ctx, project)
+		base := chooseBase(ctx, project)
+		if _, err := r.Worktrees.Create(ctx, project.RepoPath, path, branch, base.Ref); err != nil {
 			return "", err
 		}
+		started := map[string]any{"ref": base.Ref, "commit": base.Commit, "relation": base.Relation, "fetched": fetched}
+		if fetchErr != nil {
+			started["fetch_error"] = clip(fetchErr.Error(), maxEventText)
+		}
+		r.record(ctx, task.ID, EventWorkspaceBase, started)
 	}
 
 	if task.Branch != branch || task.WorktreePath != path {
@@ -545,16 +578,111 @@ func (r *Runner) prepareWorkspace(ctx context.Context, project Project, task *Ta
 	return path, nil
 }
 
-// baseRef picks where a new task branch starts: the project's default branch,
-// or its remote-tracking counterpart when there is no local one.
+// EventWorkspaceBase records where a task's branch started: the ref and
+// commit, how the local branch stood to the remote one, and whether the
+// remote could be read first.
+const EventWorkspaceBase = "workspace.base"
+
+// How a project's local target branch stands to its remote-tracking branch.
+const (
+	BaseLocalOnly  = "local_only"   // no remote-tracking branch
+	BaseRemoteOnly = "remote_only"  // no local branch
+	BaseSame       = "same"         // both at one commit
+	BaseBehind     = "local_behind" // the remote has commits the local lacks
+	BaseAhead      = "local_ahead"  // the local has commits not pushed yet
+	BaseDiverged   = "diverged"     // each has commits the other lacks
+)
+
+// baseChoice is where a task branch starts and why.
+type baseChoice struct {
+	Ref      string
+	Commit   string
+	Relation string
+}
+
+// baseRef is the ref a task's work is measured from; see chooseBase.
 func baseRef(ctx context.Context, project Project) string {
-	if _, err := runGit(ctx, project.RepoPath, "rev-parse", "--verify", "--quiet", "refs/heads/"+project.DefaultBranch); err == nil {
-		return project.DefaultBranch
+	return chooseBase(ctx, project).Ref
+}
+
+// chooseBase picks between the project's local target branch and its
+// remote-tracking counterpart, from the refs as they are (it does not fetch):
+//
+//   - only one exists: that one;
+//   - the local is behind: the remote, so work starts from what is merged;
+//   - the local is ahead: the local, which already contains the remote and
+//     keeps the owner's unpushed commits;
+//   - they diverged: the local in local-only mode, where results land on the
+//     local branch, and the remote otherwise, where they go out as a pull
+//     request against it.
+func chooseBase(ctx context.Context, project Project) baseChoice {
+	localRef, remoteRef := project.DefaultBranch, ""
+	rev := func(ref string) string {
+		out, err := runGit(ctx, project.RepoPath, "rev-parse", "--verify", "--quiet", ref+"^{commit}")
+		if err != nil {
+			return ""
+		}
+		return out
 	}
+	local := rev("refs/heads/" + project.DefaultBranch)
+	remote := ""
 	if project.Remote != "" {
-		return project.Remote + "/" + project.DefaultBranch
+		remoteRef = project.Remote + "/" + project.DefaultBranch
+		remote = rev("refs/remotes/" + remoteRef)
 	}
-	return project.DefaultBranch
+	contains := func(descendant, ancestor string) bool {
+		_, err := runGit(ctx, project.RepoPath, "merge-base", "--is-ancestor", ancestor, descendant)
+		return err == nil
+	}
+	switch {
+	case remote == "":
+		// Also the case of neither existing: Create reports the bad ref.
+		return baseChoice{Ref: localRef, Commit: local, Relation: BaseLocalOnly}
+	case local == "":
+		return baseChoice{Ref: remoteRef, Commit: remote, Relation: BaseRemoteOnly}
+	case local == remote:
+		return baseChoice{Ref: localRef, Commit: local, Relation: BaseSame}
+	case contains(remote, local):
+		return baseChoice{Ref: remoteRef, Commit: remote, Relation: BaseBehind}
+	case contains(local, remote):
+		return baseChoice{Ref: localRef, Commit: local, Relation: BaseAhead}
+	case project.TrustMode == TrustLocalOnly:
+		return baseChoice{Ref: localRef, Commit: local, Relation: BaseDiverged}
+	default:
+		return baseChoice{Ref: remoteRef, Commit: remote, Relation: BaseDiverged}
+	}
+}
+
+// defaultBaseFetchTimeout bounds reading the target branch from the remote.
+const defaultBaseFetchTimeout = 2 * time.Minute
+
+// fetchBase updates the remote-tracking ref of the project's target branch,
+// and nothing else: no local branch moves and no tags are taken. A project
+// with no remote has nothing to fetch. It reports whether the remote was
+// read. A failure is returned for the record, and the task then starts from
+// the refs the repository already has.
+func (r *Runner) fetchBase(ctx context.Context, project Project) (fetched bool, err error) {
+	if project.Remote == "" || r.NoBaseFetch {
+		return false, nil
+	}
+	timeout := r.BaseFetchTimeout
+	if timeout <= 0 {
+		timeout = defaultBaseFetchTimeout
+	}
+	refspec := "+refs/heads/" + project.DefaultBranch + ":refs/remotes/" + project.Remote + "/" + project.DefaultBranch
+	out, err := process.RunCombinedOutput(ctx, process.Options{
+		Dir:       project.RepoPath,
+		Timeout:   timeout,
+		Env:       append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "LC_ALL=C"),
+		LogPrefix: "fleet",
+	}, "git", "fetch", "--no-tags", project.Remote, refspec)
+	if err != nil {
+		if msg := strings.TrimSpace(string(out)); msg != "" {
+			return false, fmt.Errorf("git fetch: %s", msg)
+		}
+		return false, fmt.Errorf("git fetch: %w", err)
+	}
+	return true, nil
 }
 
 func (r *Runner) buildArgs(task Task, sessionID, prompt string) []string {

@@ -244,6 +244,7 @@ func TestRun_ShipLifecycle(t *testing.T) {
 		EventStatus,   // created
 		EventStatus,   // queued -> running
 		EventLiveness, // unknown -> busy
+		EventWorkspaceBase,
 		EventRunStarted,
 		EventAgentInit, EventAgentText, EventAgentToolUse, EventAgentToolResult, EventAgentResult,
 		EventLiveness, // busy -> idle

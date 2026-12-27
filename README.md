@@ -163,7 +163,7 @@ task, err = store.Transition(ctx, task.ID, fleet.StatusRunning, "slot free")
 ```go
 runner := &fleet.Runner{
     Store:      store,
-    Worktrees:  worktree.Layout{Root: "./data/worktrees"},
+    Worktrees:  worktree.Layout{Root: "./data/worktrees"}, // AddTimeout bounds `git worktree add`; 10 minutes when unset
     ReportRoot: "./data/reports", // scout reports land here
 }
 res, err := runner.Run(ctx, task.ID, fleet.RunOptions{}) // blocks; creates the worktree if needed
@@ -185,6 +185,8 @@ go sched.Run(ctx) // starts queued tasks as slots open; stops their agents when 
 store.CreateTask(ctx, fleet.NewTask{ProjectID: project.ID, Goal: "...", Priority: 5})
 sched.Kick() // look at the queue now instead of at the next poll
 ```
+
+A new task's branch starts from the project's target branch as the remote has it: the runner fetches that one branch first (no local branch moves, no tags), then compares the local branch with its remote-tracking one. Behind, the remote one is used; ahead, the local one, which keeps unpushed commits; diverged, the local one in `local-only` mode and the remote one otherwise. A failed fetch does not stop the task: it starts from the refs the repository has. The choice is recorded on the task as a `workspace.base` event (ref, commit, relation, whether the fetch worked). `Runner.NoBaseFetch` skips the fetch and `Runner.BaseFetchTimeout` bounds it. A project with no remote starts from its local branch, as before.
 
 A project runs `MaxConcurrent` tasks at once, but a task that has finished and waits on the owner holds no slot, so the next one starts from the default branch without the first one's work. Set `Project.Serial` to make the project's ship tasks wait for each other's result: while one is `review_ready` or `needs_decision`, no queued ship task of that project starts. It is off by default, and a scout neither holds nor waits. `Store.SerialHold` says which task a queued one waits on.
 
@@ -255,6 +257,7 @@ cmd.Cancel(ctx, me, task.ID, "")
 cmd.Retry(ctx, me, task.ID)
 cmd.Pass(ctx, me, task.ID)     // wave a needs_decision task through to review
 cmd.Discard(ctx, me, task.ID)  // cancel and remove the checkout; the branch is kept
+                               // a task that failed before recording a checkout: what the attempt left is removed, branch included
 
 diff, err := cmd.TaskDiff(ctx, task.ID)                     // committed and uncommitted work
 events, next, more, err := cmd.TaskEvents(ctx, task.ID, 0, 50) // paged history

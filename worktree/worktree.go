@@ -39,6 +39,15 @@ var (
 
 const gitTimeout = 60 * time.Second
 
+// DefaultAddTimeout is how long `git worktree add` may take when the caller
+// sets no limit of its own. Checking out a tree takes time in proportion to
+// its size and the disk, unlike the short commands gitTimeout is for.
+const DefaultAddTimeout = 10 * time.Minute
+
+// cleanupTimeout bounds the tidying after a failed add. It runs on its own
+// clock, because the add usually failed by running out of time.
+const cleanupTimeout = 60 * time.Second
+
 // Worktree describes one entry of `git worktree list`.
 type Worktree struct {
 	// Path is the absolute path of the working tree.
@@ -61,6 +70,19 @@ type Worktree struct {
 // Layout places worktrees under a single root as <root>/<projectID>/<taskID>.
 type Layout struct {
 	Root string
+	// AddTimeout is how long `git worktree add` may take. Zero uses
+	// DefaultAddTimeout.
+	AddTimeout time.Duration
+}
+
+// Create is the package's Create with the layout's time limit.
+func (l Layout) Create(ctx context.Context, repo, path, branch, base string) (Worktree, error) {
+	return create(ctx, repo, path, branch, base, l.AddTimeout)
+}
+
+// Attach is the package's Attach with the layout's time limit.
+func (l Layout) Attach(ctx context.Context, repo, path, branch string) (Worktree, error) {
+	return attach(ctx, repo, path, branch, l.AddTimeout)
 }
 
 // Path returns the worktree directory for a task. Both IDs must be plain
@@ -90,7 +112,15 @@ func validComponent(name string) bool {
 // It fails with ErrBranchExists if the branch is already present, and with
 // ErrPathExists if path exists and is not an empty directory. Use Attach to
 // check out an existing branch.
+//
+// A failed add leaves nothing behind: the half-made checkout, its
+// registration and the new branch are removed again, also when the failure
+// is a timeout or a cancelled context.
 func Create(ctx context.Context, repo, path, branch, base string) (Worktree, error) {
+	return create(ctx, repo, path, branch, base, 0)
+}
+
+func create(ctx context.Context, repo, path, branch, base string, timeout time.Duration) (Worktree, error) {
 	if strings.TrimSpace(branch) == "" {
 		return Worktree{}, errors.New("worktree: branch is required")
 	}
@@ -104,7 +134,8 @@ func Create(ctx context.Context, repo, path, branch, base string) (Worktree, err
 	if strings.TrimSpace(base) != "" {
 		args = append(args, base)
 	}
-	if out, err := git(ctx, repo, args...); err != nil {
+	if out, err := gitWithin(ctx, repo, addTimeout(timeout), args...); err != nil {
+		cleanupFailedAdd(ctx, repo, path, branch)
 		return Worktree{}, gitError("worktree add", out, err)
 	}
 	return find(ctx, repo, path)
@@ -112,17 +143,129 @@ func Create(ctx context.Context, repo, path, branch, base string) (Worktree, err
 
 // Attach adds a worktree at path for a branch that already exists, for
 // example to resume a task whose checkout was removed.
+//
+// A failed add removes the half-made checkout and its registration. The
+// branch is kept: it was there before and may hold work.
 func Attach(ctx context.Context, repo, path, branch string) (Worktree, error) {
+	return attach(ctx, repo, path, branch, 0)
+}
+
+func attach(ctx context.Context, repo, path, branch string, timeout time.Duration) (Worktree, error) {
 	if strings.TrimSpace(branch) == "" {
 		return Worktree{}, errors.New("worktree: branch is required")
 	}
 	if err := checkTarget(path); err != nil {
 		return Worktree{}, err
 	}
-	if out, err := git(ctx, repo, "worktree", "add", path, branch); err != nil {
+	if out, err := gitWithin(ctx, repo, addTimeout(timeout), "worktree", "add", path, branch); err != nil {
+		cleanupFailedAdd(ctx, repo, path, "")
 		return Worktree{}, gitError("worktree add", out, err)
 	}
 	return find(ctx, repo, path)
+}
+
+func addTimeout(d time.Duration) time.Duration {
+	if d <= 0 {
+		return DefaultAddTimeout
+	}
+	return d
+}
+
+// cleanupFailedAdd removes what an interrupted `git worktree add` left at
+// path: the registration, the directory, and branch when one is named (the
+// caller made it and it holds nothing). The target was missing or empty
+// before the add, so everything in it is the add's own. Errors are ignored:
+// this is best effort after another failure, and Discard covers what remains.
+func cleanupFailedAdd(ctx context.Context, repo, path, branch string) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+	defer cancel()
+	// Twice --force: an add that did not finish leaves its entry locked.
+	_, _ = git(ctx, repo, "worktree", "remove", "--force", "--force", path)
+	_ = os.RemoveAll(path)
+	_, _ = git(ctx, repo, "worktree", "prune")
+	if branch != "" {
+		_, _ = git(ctx, repo, "branch", "-D", branch)
+	}
+}
+
+// Discard removes a leftover checkout at path and, when branch is named and
+// has no commit that base lacks, that branch too. It is for a checkout nobody
+// recorded, such as one an interrupted add left behind before this package
+// cleaned up after itself. It reports whether anything was removed.
+//
+// A branch with commits of its own is refused with ErrBranchExists and
+// nothing is removed: those commits may be someone's work.
+func Discard(ctx context.Context, repo, path, branch, base string) (bool, error) {
+	hasBranch := branch != "" && branchExists(ctx, repo, branch)
+	if hasBranch {
+		out, err := git(ctx, repo, "rev-list", "--count", branch, "--not", firstNonEmptyRef(base, "HEAD"))
+		if err != nil {
+			return false, gitError("rev-list", out, err)
+		}
+		if strings.TrimSpace(string(out)) != "0" {
+			return false, fmt.Errorf("%w: %s has commits of its own", ErrBranchExists, branch)
+		}
+	}
+	registered := false
+	if list, err := List(ctx, repo); err == nil {
+		for _, wt := range list {
+			if samePath(wt.Path, path) {
+				if wt.Main {
+					return false, fmt.Errorf("%w: %s", ErrMainWorktree, path)
+				}
+				registered = true
+			}
+		}
+	} else {
+		return false, err
+	}
+	_, statErr := os.Stat(path)
+	onDisk := statErr == nil
+	if !registered && !onDisk && !hasBranch {
+		return false, nil
+	}
+	if registered {
+		if out, err := git(ctx, repo, "worktree", "remove", "--force", "--force", path); err != nil && onDisk {
+			return false, gitError("worktree remove", out, err)
+		}
+	}
+	if err := os.RemoveAll(path); err != nil {
+		return false, fmt.Errorf("worktree: remove %s: %w", path, err)
+	}
+	_, _ = git(ctx, repo, "worktree", "prune")
+	if hasBranch {
+		if out, err := git(ctx, repo, "branch", "-D", branch); err != nil {
+			return true, gitError("branch -D", out, err)
+		}
+	}
+	return true, nil
+}
+
+// Present reports whether there is a checkout at path: a directory on disk
+// or an entry in the repository's worktree list.
+func Present(ctx context.Context, repo, path string) (bool, error) {
+	if _, err := os.Stat(path); err == nil {
+		return true, nil
+	}
+	list, err := List(ctx, repo)
+	if err != nil {
+		return false, err
+	}
+	for _, wt := range list {
+		if samePath(wt.Path, path) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func firstNonEmptyRef(refs ...string) string {
+	for _, ref := range refs {
+		if strings.TrimSpace(ref) != "" {
+			return ref
+		}
+	}
+	return ""
 }
 
 // Remove deletes the worktree at path. The branch is kept.
@@ -341,7 +484,7 @@ func isNotRepo(out []byte) bool {
 }
 
 func gitError(op string, out []byte, err error) error {
-	msg := strings.TrimSpace(string(out))
+	msg := meaningfulOutput(out)
 	var exitErr *exec.ExitError
 	if msg == "" || !errors.As(err, &exitErr) {
 		return fmt.Errorf("git %s: %w", op, err)
@@ -349,10 +492,38 @@ func gitError(op string, out []byte, err error) error {
 	return fmt.Errorf("git %s: %s", op, msg)
 }
 
+// meaningfulOutput drops git's progress meter from its output. The meter
+// rewrites one line with carriage returns, which in a captured buffer is
+// thousands of characters of "Updating files: N%"; only its last state says
+// anything.
+func meaningfulOutput(out []byte) string {
+	var lines []string
+	progress := -1
+	for _, line := range strings.FieldsFunc(string(out), func(r rune) bool { return r == '\n' || r == '\r' }) {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "Updating files:") {
+			if progress >= 0 {
+				lines[progress] = line
+				continue
+			}
+			progress = len(lines)
+		}
+		lines = append(lines, line)
+	}
+	return strings.Join(lines, "\n")
+}
+
 func git(ctx context.Context, dir string, args ...string) ([]byte, error) {
+	return gitWithin(ctx, dir, gitTimeout, args...)
+}
+
+func gitWithin(ctx context.Context, dir string, timeout time.Duration, args ...string) ([]byte, error) {
 	return process.RunCombinedOutput(ctx, process.Options{
 		Dir:       dir,
-		Timeout:   gitTimeout,
+		Timeout:   timeout,
 		Env:       append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "LC_ALL=C"),
 		LogPrefix: "worktree",
 	}, "git", args...)
