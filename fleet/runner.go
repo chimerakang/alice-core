@@ -713,6 +713,15 @@ Investigate:
 
 `
 
+// shipDeliveryNote tells a ship agent how its work is collected, so that it
+// leaves the checkout holding the task's changes and nothing else.
+const shipDeliveryNote = `
+
+How your work is delivered: when you finish, every change left in this checkout is committed for you as one commit and handed to the owner for review. So:
+- Do not commit or push yourself, and do not report that nothing was committed.
+- Before you finish, run ` + "`git status`" + ` and put back every change that is not part of this task (for example with ` + "`git checkout -- <path>`" + `), including files rewritten by tools or hooks that you did not mean to change.
+- After running a command that regenerates many files, keep only the generated differences this task needs and put the rest back.`
+
 func (r *Runner) prompt(task Task, sessionID string, opts RunOptions) string {
 	if instruction := strings.TrimSpace(opts.Instruction); instruction != "" {
 		if sessionID == "" && task.Shape == ShapeScout {
@@ -731,7 +740,7 @@ func (r *Runner) prompt(task Task, sessionID string, opts RunOptions) string {
 	if task.Shape == ShapeScout {
 		return scoutPreamble + goal
 	}
-	return goal
+	return goal + shipDeliveryNote
 }
 
 // ReportPath returns where a scout task's report is written.

@@ -89,6 +89,11 @@ type Project struct {
 	// default: a task then starts as soon as a slot is free, from a base
 	// that lacks whatever earlier tasks have not landed yet.
 	Serial bool
+	// DeliverExclude are path patterns left out of the commit a delivery
+	// makes on the agent's behalf: a matching file the agent left changed
+	// is put back as the branch has it, and reported in a task event. See
+	// ExcludeMatcher for the pattern syntax and Deliverer.Deliver.
+	DeliverExclude []string
 	// BranchPrefix is prepended to task IDs to form branch names.
 	BranchPrefix string
 	// Budget holds the project's own spending limits. A zero limit means
@@ -206,6 +211,7 @@ func (p *Project) normalize() error {
 		}
 	}
 	p.VerifyCommands = commands
+	p.DeliverExclude = cleanPatterns(p.DeliverExclude)
 
 	bindings := make(map[string]string, len(p.Bindings))
 	for k, v := range p.Bindings {
