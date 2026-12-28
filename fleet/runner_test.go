@@ -235,7 +235,7 @@ func TestRun_ShipLifecycle(t *testing.T) {
 	}
 
 	wantArgs := []string{"-p", "--output-format", "stream-json", "--verbose", "--max-turns", "100",
-		"--dangerously-skip-permissions", "Fix the flaky login test"}
+		"--dangerously-skip-permissions", "Fix the flaky login test" + shipDeliveryNote}
 	if got := e.args(1); !reflect.DeepEqual(got, wantArgs) {
 		t.Errorf("args =\n  %q\nwant\n  %q", got, wantArgs)
 	}
@@ -410,7 +410,7 @@ func TestRun_FromQueuedNeverResumes(t *testing.T) {
 			t.Fatalf("a run from queued must not resume: %q", args)
 		}
 	}
-	if args[len(args)-1] != "the goal" {
+	if args[len(args)-1] != "the goal"+shipDeliveryNote {
 		t.Errorf("a fresh run must send the goal again, got %q", args[len(args)-1])
 	}
 	if res.Task.SessionID != "sess-2" {
