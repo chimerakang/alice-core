@@ -16,13 +16,20 @@ import (
 const gitTimeout = 30 * time.Second
 
 func runGit(ctx context.Context, dir string, args ...string) (string, error) {
+	out, err := runGitRaw(ctx, dir, args...)
+	return strings.TrimSpace(out), err
+}
+
+// runGitRaw is runGit without trimming, for output where leading and
+// trailing whitespace carries meaning.
+func runGitRaw(ctx context.Context, dir string, args ...string) (string, error) {
 	out, err := process.RunCombinedOutput(ctx, process.Options{
 		Dir:       dir,
 		Timeout:   gitTimeout,
 		Env:       append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "LC_ALL=C"),
 		LogPrefix: "fleet",
 	}, "git", args...)
-	return strings.TrimSpace(string(out)), err
+	return string(out), err
 }
 
 // isExitError reports whether git ran and exited non-zero, as opposed to

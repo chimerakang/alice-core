@@ -41,6 +41,9 @@ type Deliverer struct {
 	DirectPRDoneOnMerge bool
 	// BeforeLanding validates application-specific acceptance requirements.
 	BeforeLanding func(context.Context, string) error
+	// DefaultExclude are delivery exclusions applied to every project, in
+	// addition to each project's own DeliverExclude.
+	DefaultExclude []string
 }
 
 // Event types written by the Deliverer.
@@ -120,6 +123,17 @@ func (d *Deliverer) Deliver(ctx context.Context, taskID string) (Delivery, error
 
 	// Whatever the agent left uncommitted is committed for it, so the branch
 	// holds the whole result and the checkout can later be removed safely.
+	//
+	// Changes that match the delivery exclusions are put back first, so
+	// they are not part of that commit, and the task's events name them.
+	patterns := append(append([]string(nil), d.DefaultExclude...), project.DeliverExclude...)
+	excluded, err := excludeChanges(ctx, task.WorktreePath, NewExcludeMatcher(patterns...))
+	if len(excluded) > 0 {
+		_, _ = d.Store.AppendEvent(recCtx, taskID, EventDeliveryExcluded, excludedEventData(excluded))
+	}
+	if err != nil {
+		return block("delivery failed: cannot leave out the excluded changes: %v", err)
+	}
 	changes, err := worktree.Changes(ctx, task.WorktreePath)
 	if err != nil {
 		return block("delivery failed: %v", err)
