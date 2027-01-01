@@ -121,7 +121,7 @@ func (t *IssueTracker) Dispatch(ctx context.Context, projectID string, number in
 	}
 
 	unfinished, err := t.Store.ListTasks(ctx, TaskFilter{ProjectID: projectID, Statuses: []Status{
-		StatusQueued, StatusRunning, StatusVerifying, StatusReviewReady, StatusNeedsDecision,
+		StatusHeld, StatusQueued, StatusRunning, StatusVerifying, StatusReviewReady, StatusNeedsDecision,
 	}})
 	if err != nil {
 		return Task{}, err

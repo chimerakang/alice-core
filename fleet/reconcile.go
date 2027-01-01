@@ -66,7 +66,7 @@ type Reconciliation struct {
 // been made. Nothing here calls a model.
 //
 // Only tasks that are review_ready or needs_decision are looked at. A task
-// that is queued, running or verifying is left to finish.
+// that is held, queued, running or verifying is left alone.
 //
 //   - Its pull request was merged: the task becomes done.
 //   - Its pull request was closed without merging: a review_ready task

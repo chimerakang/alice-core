@@ -20,7 +20,7 @@ Alice 目前以 `hermes` 把一個目標拆成子任務再逐一執行與審查�
 | Trust mode | `no-mistakes`（驗收通過且擁有者核准才合併）、`direct-pr`（驗收通過自動開 PR）、`local-only`（只在本地分支，不 push） |
 | Worktree | 每個 ship 任務一個獨立 worktree 與分支（預設前綴 `alice/`） |
 
-任務狀態：`queued → running → verifying → review_ready → done`，另有 `failed`、`needs_decision`、`cancelled`。
+任務狀態：`queued → running → verifying → review_ready → done`，另有 `failed`、`needs_decision`、`cancelled`。已建立但暫不排程的任務為 `held`，見 [fleet-held-tasks.md](../fleet-held-tasks.md)。
 
 存活狀態與任務狀態分開記錄：`busy / idle / unknown / dead`。缺少或過期的訊號一律視為 `unknown`，不可視為 `idle`。
 

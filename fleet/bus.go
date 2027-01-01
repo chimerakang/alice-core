@@ -27,9 +27,9 @@ type Bus struct {
 const DefaultBusInterval = 250 * time.Millisecond
 
 // LifecycleEvents are the event types that describe how tasks are doing, as
-// opposed to what their agents are saying: status changes, liveness changes,
-// verification results, and wakes.
-var LifecycleEvents = []string{EventStatus, EventLiveness, EventVerification, EventWake, EventStartupResumed, EventStartupResumeCapped}
+// opposed to what their agents are saying: status changes, holds, liveness
+// changes, verification results, and wakes.
+var LifecycleEvents = []string{EventStatus, EventHold, EventLiveness, EventVerification, EventWake, EventStartupResumed, EventStartupResumeCapped}
 
 // BusEvent is an event from the log together with the project it belongs to.
 type BusEvent struct {

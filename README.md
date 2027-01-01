@@ -190,6 +190,16 @@ A new task's branch starts from the project's target branch as the remote has it
 
 A project runs `MaxConcurrent` tasks at once, but a task that has finished and waits on the owner holds no slot, so the next one starts from the default branch without the first one's work. Set `Project.Serial` to make the project's ship tasks wait for each other's result: while one is `review_ready` or `needs_decision`, no queued ship task of that project starts. It is off by default, and a scout neither holds nor waits. `Store.SerialHold` says which task a queued one waits on.
 
+A task that should exist but not start yet, because it waits for another issue say, is created held. It has an ID, a history and a reason with structured data, but the scheduler leaves it alone until the application releases it:
+
+```go
+task, created, err := store.CreateHeldTask(ctx, newTask, fleet.Hold{Reason: "waiting on #309", Data: blockers}) // created is false if the issue already has an unfinished task
+store.UpdateHold(ctx, task.ID, fleet.Hold{Reason: "waiting on #310", Data: blockers})
+store.ReleaseTask(ctx, task.ID, fleet.Release{Goal: &goal}) // one caller succeeds; the others get ErrNotHeld
+```
+
+`Commander.Hold` and `Commander.Release` do the same with an audit entry. See [docs/fleet-held-tasks.md](docs/fleet-held-tasks.md) for the rules, and for moving over from a status of your own.
+
 In `direct-pr` mode a task is done once its pull request is open, so a serial project's next task starts before that pull request merges unless `Deliverer.DirectPRDoneOnMerge` is set (see below).
 
 After the agent finishes, `fleet.Verifier` runs the project's `VerifyCommands` in the task's worktree and judges by exit code alone. A failure is sent back to the same agent session with the failing command and its output, up to `MaxRetries` times, then the task becomes `needs_decision`. A scout is checked for a non-empty report and an untouched checkout. Every check is stored in `fleet_verifications`.
@@ -267,7 +277,7 @@ go rec.Run(ctx)
 | its pull request was closed without merging, and its issue was closed | `cancelled` | `cancelled` |
 | no open pull request, and its issue was closed | `cancelled` | `cancelled` |
 
-Queued, running and verifying tasks are never touched, nor is any checkout or branch. When GitHub cannot be reached nothing changes. Each change is written to the task's event log as `reconcile.applied`.
+Held, queued, running and verifying tasks are never touched, nor is any checkout or branch. When GitHub cannot be reached nothing changes. Each change is written to the task's event log as `reconcile.applied`.
 
 `Scheduler.Run` begins with `Runner.Recover`, which reconciles stored state with reality after a crash or restart: a task stored as running with no process behind it is marked dead and moved to `needs_decision` with its session intact, an agent process that outlived the host is stopped, and checkouts that no unfinished task owns are reported (never deleted) with their size and, in `KeepReason`, what stands in the way of reclaiming them. Set `Scheduler.OnRecovery` to receive the report.
 
@@ -343,7 +353,7 @@ notifier.SetMode(ctx, fleet.NotifyAFK, &fleet.AFKGrant{
 summary, err := notifier.Back(ctx) // what was handled and what was held
 ```
 
-Task lifecycle: `queued → running → verifying → review_ready → done`, with `needs_decision`, `failed` and `cancelled` as the exits. `fleet.CanTransition` holds the full table; an illegal change returns a `*fleet.TransitionError`.
+Task lifecycle: `queued → running → verifying → review_ready → done`, with `needs_decision`, `failed` and `cancelled` as the exits. A task can also begin as `held`, which leads to `queued` or `cancelled`. `fleet.CanTransition` holds the full table; an illegal change returns a `*fleet.TransitionError`.
 
 ## Git Integration
 
