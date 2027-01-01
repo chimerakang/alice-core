@@ -72,8 +72,19 @@ func CLIEnv() []string {
 	return cleanEnvForCLI()
 }
 
+// CleanCLIEnv does to the given environment what CLIEnv does to the current
+// one. The switches are added last, so they win over entries of the same name
+// in env. env is not modified.
+func CleanCLIEnv(env []string) []string {
+	return cleanEnv(env)
+}
+
 // cleanEnvForCLI returns the current env without Claude Code nesting-detection vars.
 func cleanEnvForCLI() []string {
+	return cleanEnv(os.Environ())
+}
+
+func cleanEnv(from []string) []string {
 	blocked := map[string]bool{
 		"CLAUDECODE":             true,
 		"CLAUDE_CODE_ENTRYPOINT": true,
@@ -81,7 +92,7 @@ func cleanEnvForCLI() []string {
 		"CLAUDE_AGENT_SDK_VERSION":                  true,
 	}
 	var env []string
-	for _, e := range os.Environ() {
+	for _, e := range from {
 		key := strings.SplitN(e, "=", 2)[0]
 		if !blocked[key] {
 			env = append(env, e)

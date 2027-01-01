@@ -30,6 +30,11 @@ type Verifier struct {
 	// OutputTail is how many bytes of a check's output are stored and fed
 	// back. Zero means DefaultOutputTail.
 	OutputTail int
+	// Environments, when set, gives the project's VerifyCommands the
+	// environment the task's agent ran with. It must be the same value as
+	// Runner.Environments; a Scheduler fills it in when it is nil. When
+	// both are nil the commands inherit the host's environment.
+	Environments *Environments
 }
 
 // Verifier defaults.
@@ -70,7 +75,12 @@ type VerifyResult struct {
 //
 // A ship task is checked with its project's VerifyCommands, run in order in
 // the task's worktree. A scout task is checked for a non-empty report and for
-// having left its checkout exactly as it found it.
+// having left its checkout exactly as it found it; those checks are made by
+// this process and run no project command, so Environments does not apply.
+//
+// When the environment for a ship task cannot be prepared no check runs and
+// no round is recorded: the task becomes needs_decision, which keeps the
+// agent's work and session.
 func (v *Verifier) Verify(ctx context.Context, taskID string) (VerifyResult, error) {
 	if v.Store == nil {
 		return VerifyResult{}, errors.New("fleet: Verifier.Store is required")
@@ -89,10 +99,21 @@ func (v *Verifier) Verify(ctx context.Context, taskID string) (VerifyResult, err
 
 	var steps []verify.Step
 	if task.Shape == ShapeScout {
+		v.Environments.forget(taskID)
 		steps = v.scoutSteps(project, task)
 	} else {
+		var env []string
+		if v.Environments.enabled() {
+			prepared, err := v.Environments.forVerify(ctx, project, task)
+			if err != nil || ctx.Err() != nil {
+				return v.stopForEnvironment(ctx, taskID, err)
+			}
+			env = prepared.vars
+			_, _ = v.Store.AppendEvent(ctx, taskID, EventEnvironment, prepared.event(environmentForVerify))
+		}
 		for _, command := range project.VerifyCommands {
 			step := verify.Shell(command)
+			step.Env = env
 			step.Timeout = v.StepTimeout
 			steps = append(steps, step)
 		}
@@ -128,6 +149,24 @@ func (v *Verifier) Verify(ctx context.Context, taskID string) (VerifyResult, err
 		return VerifyResult{}, fmt.Errorf("fleet: record verification outcome for task %s (%s: %s): %w", taskID, next, reason, err)
 	}
 	return res, nil
+}
+
+// stopForEnvironment hands the owner a task whose checks could not run
+// because its environment could not be prepared.
+func (v *Verifier) stopForEnvironment(ctx context.Context, taskID string, cause error) (VerifyResult, error) {
+	recCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	var reason string
+	if ctx.Err() != nil {
+		reason = verificationInterruptedPrefix + ctx.Err().Error()
+	} else {
+		reason = "verification could not run: " + cause.Error()
+	}
+	task, err := v.Store.Transition(recCtx, taskID, StatusNeedsDecision, reason)
+	if err != nil {
+		return VerifyResult{}, fmt.Errorf("fleet: record verification outcome for task %s (%s): %w", taskID, reason, err)
+	}
+	return VerifyResult{Task: task}, nil
 }
 
 // decide picks the task's next status. An empty status means "stay

@@ -439,10 +439,16 @@ func (s *Scheduler) stopForBudget(ctx context.Context, taskID string, res RunRes
 }
 
 func (s *Scheduler) verifier() *Verifier {
-	if s.Verifier != nil {
-		return s.Verifier
+	if s.Verifier == nil {
+		return &Verifier{Store: s.Store, ReportRoot: s.Runner.ReportRoot, Environments: s.Runner.Environments}
 	}
-	return &Verifier{Store: s.Store, ReportRoot: s.Runner.ReportRoot}
+	if s.Verifier.Environments == nil && s.Runner.Environments != nil {
+		// Checks must not run in another environment than the agent did.
+		v := *s.Verifier
+		v.Environments = s.Runner.Environments
+		return &v
+	}
+	return s.Verifier
 }
 
 func (s *Scheduler) maxConcurrent() int {
