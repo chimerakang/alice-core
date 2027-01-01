@@ -94,6 +94,11 @@ type Project struct {
 	// is put back as the branch has it, and reported in a task event. See
 	// ExcludeMatcher for the pattern syntax and Deliverer.Deliver.
 	DeliverExclude []string
+	// SkipMergeChecks lets the project's pull requests be merged without
+	// waiting for their checks. Off by default: Approve and Merge refuse a
+	// pull request whose checks are still running or have failed, with a
+	// *PullRequestChecksError. See Deliverer.
+	SkipMergeChecks bool
 	// BranchPrefix is prepended to task IDs to form branch names.
 	BranchPrefix string
 	// Budget holds the project's own spending limits. A zero limit means

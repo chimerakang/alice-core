@@ -39,10 +39,10 @@ func (s *Store) RegisterProject(ctx context.Context, p Project) (Project, error)
 	err = s.inTx(ctx, func(tx querier) error {
 		_, err := tx.ExecContext(ctx, `INSERT INTO fleet_projects
 			(id, name, repo_path, remote, default_branch, trust_mode, verify_commands,
-			 max_concurrent, branch_prefix, budget, serial, deliver_exclude, created_at, updated_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			 max_concurrent, branch_prefix, budget, serial, deliver_exclude, skip_merge_checks, created_at, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			p.ID, p.Name, p.RepoPath, p.Remote, p.DefaultBranch, string(p.TrustMode), string(commands),
-			p.MaxConcurrent, p.BranchPrefix, string(budget), p.Serial, string(exclude), toMillis(now), toMillis(now))
+			p.MaxConcurrent, p.BranchPrefix, string(budget), p.Serial, string(exclude), p.SkipMergeChecks, toMillis(now), toMillis(now))
 		if isUniqueViolation(err) {
 			return fmt.Errorf("%w: %s (%s)", ErrProjectExists, p.ID, p.RepoPath)
 		}
@@ -75,7 +75,7 @@ func (s *Store) prepareProject(ctx context.Context, p *Project) error {
 }
 
 const projectColumns = `id, name, repo_path, remote, default_branch, trust_mode, verify_commands,
-	max_concurrent, branch_prefix, budget, serial, deliver_exclude, created_at, updated_at`
+	max_concurrent, branch_prefix, budget, serial, deliver_exclude, skip_merge_checks, created_at, updated_at`
 
 func scanProject(row interface{ Scan(...any) error }) (Project, error) {
 	var (
@@ -85,7 +85,7 @@ func scanProject(row interface{ Scan(...any) error }) (Project, error) {
 		created, updated        int64
 	)
 	err := row.Scan(&p.ID, &p.Name, &p.RepoPath, &p.Remote, &p.DefaultBranch, &trust, &commands,
-		&p.MaxConcurrent, &p.BranchPrefix, &budget, &p.Serial, &exclude, &created, &updated)
+		&p.MaxConcurrent, &p.BranchPrefix, &budget, &p.Serial, &exclude, &p.SkipMergeChecks, &created, &updated)
 	if err != nil {
 		return Project{}, err
 	}
@@ -238,10 +238,10 @@ func (s *Store) UpdateProject(ctx context.Context, id string, change func(*Proje
 		}
 		res, err := tx.ExecContext(ctx, `UPDATE fleet_projects SET
 			name = ?, repo_path = ?, remote = ?, default_branch = ?, trust_mode = ?,
-			verify_commands = ?, max_concurrent = ?, branch_prefix = ?, budget = ?, serial = ?, deliver_exclude = ?, updated_at = ?
+			verify_commands = ?, max_concurrent = ?, branch_prefix = ?, budget = ?, serial = ?, deliver_exclude = ?, skip_merge_checks = ?, updated_at = ?
 			WHERE id = ?`,
 			updated.Name, updated.RepoPath, updated.Remote, updated.DefaultBranch, string(updated.TrustMode),
-			string(commands), updated.MaxConcurrent, updated.BranchPrefix, string(budget), updated.Serial, string(exclude), toMillis(now), id)
+			string(commands), updated.MaxConcurrent, updated.BranchPrefix, string(budget), updated.Serial, string(exclude), updated.SkipMergeChecks, toMillis(now), id)
 		if isUniqueViolation(err) {
 			return fmt.Errorf("%w: %s", ErrProjectExists, updated.RepoPath)
 		}

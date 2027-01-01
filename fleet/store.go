@@ -249,6 +249,7 @@ var addedColumns = []struct{ table, column, definition string }{
 	{"fleet_tasks", "target_branch", "TEXT NOT NULL DEFAULT ''"},
 	{"fleet_projects", "serial", "INTEGER NOT NULL DEFAULT 0"},
 	{"fleet_projects", "deliver_exclude", "TEXT NOT NULL DEFAULT '[]'"},
+	{"fleet_projects", "skip_merge_checks", "INTEGER NOT NULL DEFAULT 0"},
 }
 
 func (s *Store) migrate() error {
