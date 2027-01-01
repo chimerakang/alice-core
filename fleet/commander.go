@@ -57,6 +57,7 @@ const (
 	CmdMerge           = "merge"
 	CmdDiscard         = "discard"
 	CmdPass            = "pass"
+	CmdReclaim         = "reclaim"
 )
 
 // EventDiscarded is recorded when a task's result is thrown away.
@@ -403,7 +404,40 @@ func (c *Commander) discardUnrecorded(ctx context.Context, task Task) (bool, err
 	return worktree.Discard(ctx, project.RepoPath, path, project.BranchName(task.ID), baseRef(ctx, project))
 }
 
+// Reclaim removes the checkouts of finished tasks that are safe to remove,
+// now, for one task, one project or the whole fleet. It follows the same
+// rules as the automatic passes and keeps what they would keep; only the
+// retention period can be waived, with ReclaimRequest.IgnoreRetention.
+// PreviewReclaim shows what it would do.
+func (c *Commander) Reclaim(ctx context.Context, actor Actor, req ReclaimRequest) (ReclaimReport, error) {
+	if err := c.check(actor); err != nil {
+		return ReclaimReport{}, err
+	}
+	reclaimer, err := c.reclaimer()
+	if err != nil {
+		return ReclaimReport{}, c.audit(ctx, actor, CmdReclaim, req.ProjectID, req.TaskID, "", err)
+	}
+	report, err := reclaimer.reclaim(ctx, req, actor.ID)
+	detail := fmt.Sprintf("removed %d, kept %d, freed %d bytes",
+		len(report.Removed()), len(report.Kept()), report.FreedBytes())
+	if req.IgnoreRetention {
+		detail += " [retention ignored]"
+	}
+	return report, c.audit(ctx, actor, CmdReclaim, req.ProjectID, req.TaskID, detail, err)
+}
+
 // ── queries ──────────────────────────────────────────────────────────────────
+
+// PreviewReclaim reports what Reclaim would do with the same request, and
+// changes nothing. It is also the list of checkouts taking up space: each
+// with its size and, when it is being kept, the reason.
+func (c *Commander) PreviewReclaim(ctx context.Context, req ReclaimRequest) (ReclaimReport, error) {
+	reclaimer, err := c.reclaimer()
+	if err != nil {
+		return ReclaimReport{}, err
+	}
+	return reclaimer.Preview(ctx, req)
+}
 
 // ListProjects returns every project.
 func (c *Commander) ListProjects(ctx context.Context) ([]Project, error) {
@@ -675,6 +709,13 @@ func (c *Commander) runner() *Runner {
 		return c.Scheduler.Runner
 	}
 	return nil
+}
+
+func (c *Commander) reclaimer() (*Reclaimer, error) {
+	if c.Scheduler == nil {
+		return nil, errors.New("fleet: Commander.Scheduler is required to reclaim checkouts")
+	}
+	return c.Scheduler.reclaimer(), nil
 }
 
 func (c *Commander) deliverer() *Deliverer {

@@ -423,7 +423,7 @@ func TestParseList(t *testing.T) {
 	want := []Worktree{
 		{Path: "/srv/repo", Head: "1111111111111111111111111111111111111111", Branch: "main", Main: true},
 		{Path: "/srv/wt/detached", Head: "2222222222222222222222222222222222222222", Detached: true},
-		{Path: "/srv/wt/with space", Head: "3333333333333333333333333333333333333333", Branch: "alice/t-1", Locked: true},
+		{Path: "/srv/wt/with space", Head: "3333333333333333333333333333333333333333", Branch: "alice/t-1", Locked: true, LockReason: "reason here"},
 		{Path: "/srv/wt/gone", Head: "4444444444444444444444444444444444444444", Branch: "alice/t-2", Prunable: true},
 	}
 	if got := parseList(out); !reflect.DeepEqual(got, want) {
@@ -632,5 +632,52 @@ func TestMeaningfulOutput(t *testing.T) {
 	}
 	if got := meaningfulOutput([]byte("  fatal: bad\n")); got != "fatal: bad" {
 		t.Fatalf("plain output changed: %q", got)
+	}
+}
+
+func TestRemoveUnfinished(t *testing.T) {
+	repo := newRepo(t)
+	add := func(name string, lock ...string) string {
+		path := filepath.Join(t.TempDir(), name)
+		if _, err := Create(ctx, repo, path, "alice/"+name, "main"); err != nil {
+			t.Fatal(err)
+		}
+		if lock != nil {
+			gitT(t, repo, append(append([]string{"worktree", "lock"}, lock...), path)...)
+		}
+		return path
+	}
+	partial := add("partial", "--reason", "initializing")
+	if err := os.Remove(filepath.Join(partial, "README.md")); err != nil {
+		t.Fatal(err)
+	}
+	empty := add("empty", "--reason", "initializing")
+	for _, name := range []string{"README.md", ".gitignore", ".git"} {
+		if err := os.Remove(filepath.Join(empty, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, path := range []string{partial, empty} {
+		if err := RemoveUnfinished(ctx, repo, path); err != nil {
+			t.Fatalf("RemoveUnfinished(%s): %v", path, err)
+		}
+		if present, err := Present(ctx, repo, path); err != nil || present {
+			t.Errorf("%s: present = %v, err = %v", path, present, err)
+		}
+		if !branchExists(ctx, repo, "alice/"+filepath.Base(path)) {
+			t.Errorf("%s: the branch was removed", path)
+		}
+	}
+
+	for _, path := range []string{add("complete"), add("locked", "--reason", "mine")} {
+		if err := RemoveUnfinished(ctx, repo, path); !errors.Is(err, ErrNotInitializing) {
+			t.Errorf("%s: err = %v, want ErrNotInitializing", path, err)
+		}
+		if _, err := os.Stat(path); err != nil {
+			t.Errorf("%s was removed", path)
+		}
+	}
+	if err := RemoveUnfinished(ctx, repo, t.TempDir()); !errors.Is(err, ErrNotWorktree) {
+		t.Errorf("unregistered: err = %v, want ErrNotWorktree", err)
 	}
 }

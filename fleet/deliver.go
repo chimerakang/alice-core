@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -262,7 +263,7 @@ func (d *Deliverer) Approve(ctx context.Context, taskID, approver string) (Task,
 		if err := d.checksPassed(ctx, task, project); err != nil {
 			return Task{}, err
 		}
-		if err := d.forge().MergePullRequest(ctx, task.WorktreePath, task.PRNumber); err != nil {
+		if err := d.forge().MergePullRequest(ctx, forgeDir(task, project), task.PRNumber); err != nil {
 			return Task{}, err
 		}
 		landed = "merged " + task.PRURL
@@ -273,7 +274,7 @@ func (d *Deliverer) Approve(ctx context.Context, taskID, approver string) (Task,
 		if err := d.checksPassed(ctx, task, project); err != nil {
 			return Task{}, err
 		}
-		if err := d.forge().MergePullRequest(ctx, task.WorktreePath, task.PRNumber); err != nil {
+		if err := d.forge().MergePullRequest(ctx, forgeDir(task, project), task.PRNumber); err != nil {
 			return Task{}, err
 		}
 		landed = "merged " + task.PRURL
@@ -321,7 +322,7 @@ func (d *Deliverer) Merge(ctx context.Context, taskID, approver string) (Task, e
 	if err := d.checksPassed(ctx, task, project); err != nil {
 		return Task{}, err
 	}
-	if err := d.forge().MergePullRequest(ctx, task.WorktreePath, task.PRNumber); err != nil {
+	if err := d.forge().MergePullRequest(ctx, forgeDir(task, project), task.PRNumber); err != nil {
 		return Task{}, err
 	}
 	approver = firstNonEmpty(strings.TrimSpace(approver), "owner")
@@ -342,11 +343,20 @@ func (d *Deliverer) checksPassed(ctx context.Context, task Task, project Project
 	if project.SkipMergeChecks {
 		return nil
 	}
-	checks, err := d.forge().PullRequestChecks(ctx, task.WorktreePath, task.PRNumber)
+	checks, err := d.forge().PullRequestChecks(ctx, forgeDir(task, project), task.PRNumber)
 	if err != nil {
 		return fmt.Errorf("fleet: read the checks of pull request #%d: %w", task.PRNumber, err)
 	}
 	return checksBlocking(task.PRNumber, task.PRURL, checks)
+}
+
+// forgeDir is the checkout that identifies the repository to the forge: the
+// task's own, or the project's once the task's has been reclaimed.
+func forgeDir(task Task, project Project) string {
+	if info, err := os.Stat(task.WorktreePath); task.WorktreePath != "" && err == nil && info.IsDir() {
+		return task.WorktreePath
+	}
+	return project.RepoPath
 }
 
 // fastForward moves the project's default branch to branch without creating
