@@ -54,6 +54,7 @@ func walk(t *testing.T, store *Store, id string, path ...Status) Task {
 // The full transition matrix, written out independently of the implementation.
 // Rows are "from", the listed statuses are the only legal "to".
 var wantTransitions = map[Status][]Status{
+	StatusHeld:          {StatusQueued, StatusCancelled},
 	StatusQueued:        {StatusRunning, StatusCancelled},
 	StatusRunning:       {StatusVerifying, StatusNeedsDecision, StatusFailed, StatusCancelled},
 	StatusVerifying:     {StatusReviewReady, StatusDone, StatusRunning, StatusNeedsDecision, StatusFailed, StatusCancelled},
@@ -107,10 +108,18 @@ func TestTransition_Matrix(t *testing.T) {
 		for _, to := range wantTransitions[from] {
 			allowed[to] = true
 		}
+		if from == StatusHeld {
+			allowed[StatusQueued] = false // only ReleaseTask makes this change
+		}
 		for _, to := range AllStatuses {
 			t.Run(fmt.Sprintf("%s_to_%s", from, to), func(t *testing.T) {
-				task := mustCreate(t, store, NewTask{})
-				walk(t, store, task.ID, pathTo[from]...)
+				var task Task
+				if from == StatusHeld {
+					task = mustHold(t, store, NewTask{}, Hold{})
+				} else {
+					task = mustCreate(t, store, NewTask{})
+					walk(t, store, task.ID, pathTo[from]...)
+				}
 				eventsBefore, _ := store.ListEvents(ctx, task.ID, 0, 0)
 
 				got, err := store.Transition(ctx, task.ID, to, "because")
@@ -157,6 +166,7 @@ func TestTransition_UnknownTargetAndTask(t *testing.T) {
 
 func TestStatusPredicates(t *testing.T) {
 	cases := map[Status][3]bool{ // terminal, active, needs owner
+		StatusHeld:          {false, false, false},
 		StatusQueued:        {false, false, false},
 		StatusRunning:       {false, true, false},
 		StatusVerifying:     {false, true, false},

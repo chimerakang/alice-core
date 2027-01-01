@@ -13,6 +13,17 @@ import (
 // CreateTask queues a new task for a project. The project's trust mode at
 // this moment is copied onto the task and stays with it.
 func (s *Store) CreateTask(ctx context.Context, in NewTask) (Task, error) {
+	t, err := in.task()
+	if err != nil {
+		return Task{}, err
+	}
+	t.Status = StatusQueued
+	return s.createTask(ctx, t, "created", nil)
+}
+
+// task validates the input and fills in its defaults. The result has no ID,
+// status or times yet.
+func (in NewTask) task() (Task, error) {
 	t := Task{
 		ProjectID: strings.TrimSpace(in.ProjectID),
 		Shape:     in.Shape,
@@ -21,7 +32,6 @@ func (s *Store) CreateTask(ctx context.Context, in NewTask) (Task, error) {
 		Model:     strings.TrimSpace(in.Model),
 		Priority:  in.Priority,
 		Budget:    in.Budget,
-		Status:    StatusQueued,
 		Liveness:  LivenessUnknown,
 	}
 	if t.Shape == "" {
@@ -38,9 +48,6 @@ func (s *Store) CreateTask(ctx context.Context, in NewTask) (Task, error) {
 		if t.Source.IssueNumber != 0 {
 			return Task{}, fmt.Errorf("%w: a manual task cannot carry an issue number", ErrInvalidTask)
 		}
-		if t.Goal == "" {
-			return Task{}, fmt.Errorf("%w: goal is required", ErrInvalidTask)
-		}
 	case SourceIssue:
 		if t.Source.IssueNumber <= 0 {
 			return Task{}, fmt.Errorf("%w: an issue task needs a positive issue number", ErrInvalidTask)
@@ -51,9 +58,27 @@ func (s *Store) CreateTask(ctx context.Context, in NewTask) (Task, error) {
 	if t.ProjectID == "" {
 		return Task{}, fmt.Errorf("%w: project is required", ErrInvalidTask)
 	}
-	if t.Budget.CostUSD < 0 || t.Budget.Tokens < 0 || t.Budget.UnpricedTokens < 0 {
-		return Task{}, fmt.Errorf("%w: a budget cannot be negative", ErrInvalidTask)
+	if err := t.checkContent(); err != nil {
+		return Task{}, err
 	}
+	return t, nil
+}
+
+// checkContent validates the parts of a task that can change before it runs.
+func (t Task) checkContent() error {
+	if t.Source.Kind == SourceManual && t.Goal == "" {
+		return fmt.Errorf("%w: goal is required", ErrInvalidTask)
+	}
+	if t.Budget.CostUSD < 0 || t.Budget.Tokens < 0 || t.Budget.UnpricedTokens < 0 {
+		return fmt.Errorf("%w: a budget cannot be negative", ErrInvalidTask)
+	}
+	return nil
+}
+
+// createTask stores a validated task under a new ID. more, when set, runs in
+// the same transaction once the task and its first event are written; an
+// error from it undoes both and is returned as it is.
+func (s *Store) createTask(ctx context.Context, t Task, reason string, more func(tx querier, id string, now int64) error) (Task, error) {
 	budget, err := json.Marshal(t.Budget)
 	if err != nil {
 		return Task{}, fmt.Errorf("fleet: encode budget: %w", err)
@@ -69,6 +94,7 @@ func (s *Store) CreateTask(ctx context.Context, in NewTask) (Task, error) {
 			return Task{}, err
 		}
 		t.ID = id
+		var moreErr error
 		err = s.inTx(ctx, func(tx querier) error {
 			var trust string
 			err := tx.QueryRowContext(ctx, `SELECT trust_mode FROM fleet_projects WHERE id = ?`, t.ProjectID).Scan(&trust)
@@ -88,9 +114,17 @@ func (s *Store) CreateTask(ctx context.Context, in NewTask) (Task, error) {
 			if err != nil {
 				return err
 			}
-			_, err = appendEvent(ctx, tx, t.ID, EventStatus, StatusChange{To: StatusQueued, Reason: "created"}, toMillis(now))
-			return err
+			if _, err = appendEvent(ctx, tx, t.ID, EventStatus, StatusChange{To: t.Status, Reason: reason}, toMillis(now)); err != nil {
+				return err
+			}
+			if more != nil {
+				moreErr = more(tx, t.ID, toMillis(now))
+			}
+			return moreErr
 		})
+		if moreErr != nil {
+			return Task{}, moreErr
+		}
 		if isUniqueViolation(err) && attempt < 4 {
 			continue
 		}
@@ -106,7 +140,8 @@ func (s *Store) CreateTask(ctx context.Context, in NewTask) (Task, error) {
 
 const taskColumns = `id, project_id, shape, goal, source_kind, issue_number, trust_mode, model, priority,
 	status, status_reason, branch, worktree_path, session_id, target_branch,
-	input_tokens, output_tokens, cost_usd, created_at, updated_at, started_at, finished_at, last_activity_at, liveness, pr_url, pr_number, budget, quota_backend, quota_model, quota_transfers`
+	input_tokens, output_tokens, cost_usd, created_at, updated_at, started_at, finished_at, last_activity_at, liveness, pr_url, pr_number, budget, quota_backend, quota_model, quota_transfers,
+	hold_key, hold_data, hold_checked_at`
 
 func scanTask(row interface{ Scan(...any) error }) (Task, error) {
 	var (
@@ -115,10 +150,13 @@ func scanTask(row interface{ Scan(...any) error }) (Task, error) {
 		liveness, budget           string
 		created, updated           int64
 		started, finished, active  sql.NullInt64
+		holdKey, holdData          string
+		holdChecked                int64
 	)
 	err := row.Scan(&t.ID, &t.ProjectID, &shape, &t.Goal, &kind, &t.Source.IssueNumber, &trust, &t.Model, &t.Priority,
 		&status, &t.StatusReason, &t.Branch, &t.WorktreePath, &t.SessionID, &t.TargetBranch,
-		&t.InputTokens, &t.OutputTokens, &t.CostUSD, &created, &updated, &started, &finished, &active, &liveness, &t.PRURL, &t.PRNumber, &budget, &t.quotaBackend, &t.quotaModel, &t.quotaTransfers)
+		&t.InputTokens, &t.OutputTokens, &t.CostUSD, &created, &updated, &started, &finished, &active, &liveness, &t.PRURL, &t.PRNumber, &budget, &t.quotaBackend, &t.quotaModel, &t.quotaTransfers,
+		&holdKey, &holdData, &holdChecked)
 	if err != nil {
 		return Task{}, err
 	}
@@ -129,6 +167,12 @@ func scanTask(row interface{ Scan(...any) error }) (Task, error) {
 	t.Liveness = Liveness(liveness)
 	if err := json.Unmarshal([]byte(budget), &t.Budget); err != nil {
 		return Task{}, fmt.Errorf("fleet: decode budget of %s: %w", t.ID, err)
+	}
+	if t.Status == StatusHeld {
+		t.Hold = &Hold{Reason: t.StatusReason, Key: holdKey, CheckedAt: fromMillis(holdChecked)}
+		if holdData != noHoldData {
+			t.Hold.Data = json.RawMessage(holdData)
+		}
 	}
 	return t, nil
 }
@@ -205,6 +249,11 @@ func (f TaskFilter) where() (string, []any) {
 			args = append(args, string(st))
 		}
 	}
+	if f.Hold != nil {
+		cond, holdArgs := f.Hold.where()
+		conds = append(conds, cond)
+		args = append(args, holdArgs...)
+	}
 	if len(conds) == 0 {
 		return "", nil
 	}
@@ -217,6 +266,9 @@ func (f TaskFilter) where() (string, []any) {
 // A change the lifecycle forbids returns a *TransitionError (matching
 // ErrInvalidTransition) and leaves the task untouched. If another caller
 // changed the task's status first, ErrConflict is returned.
+//
+// A held task can be cancelled this way but not queued: that is a release,
+// which only ReleaseTask makes.
 func (s *Store) Transition(ctx context.Context, taskID string, to Status, reason string) (Task, error) {
 	return s.transition(ctx, taskID, to, reason, false)
 }
@@ -256,7 +308,8 @@ func (s *Store) transitionTask(ctx context.Context, taskID string, to Status, re
 				return fmt.Errorf("%w: task %s has a newer status event", ErrConflict, taskID)
 			}
 		}
-		if !to.Valid() || !CanTransition(current.Status, to) {
+		if !to.Valid() || !CanTransition(current.Status, to) ||
+			(current.Status == StatusHeld && to == StatusQueued) {
 			return &TransitionError{TaskID: taskID, From: current.Status, To: to}
 		}
 		now := toMillis(s.now())

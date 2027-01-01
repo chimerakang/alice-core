@@ -16,7 +16,7 @@ Reusable Go library extracted from [Alice](https://github.com/chimerakang/alice)
 | `chat/` | `ChatContext` and its lifecycle, native session policy, `ExecutionLifecycle`, error recovery policy. No orchestrator dependency |
 | `errorclass/` | Classifies error text as rate limit, overload, network reset, timeout, EOF, context overflow, or killed |
 | `ghissue/` | GitHub issues via the `gh` CLI: fetch, checklist parsing and write-back, comments, labels, issue lifecycle FSM |
-| `fleet/` | Command layer for running agents across projects: project registry, task model and lifecycle state machine, append-only task event log, a `Runner` (one agent per task in its own worktree), a `Verifier` (acceptance by exit code), a `Scheduler` (queue and concurrency limits), a `Deliverer` (commit, push, pull request, approval), a `Watcher` (zero-token supervision with a durable wake queue), and the operating surface: `Commander` (audited commands and queries), `Bus` (resumable event stream) and `Notifier` (normal / quiet / afk) |
+| `fleet/` | Command layer for running agents across projects: project registry, task model and lifecycle state machine, append-only task event log, a `Runner` (one agent per task in its own worktree), a `Verifier` (acceptance by exit code), a `Scheduler` (queue and concurrency limits), a `Deliverer` (commit, push, pull request, approval), a `Reclaimer` (removes finished checkouts when nothing is lost), a `Watcher` (zero-token supervision with a durable wake queue), and the operating surface: `Commander` (audited commands and queries), `Bus` (resumable event stream) and `Notifier` (normal / quiet / afk) |
 | `worktree/` | Per-task git worktrees: create, attach, list, prune, and removal that refuses uncommitted work |
 | `verify/` | Acceptance checks judged by exit code: `Step` interface, shell-command steps, `go build` / `tsc` / `jq` steps, path deny-list guard |
 | `engine/` | `DirectEngine` (one agent run), execution interfaces, runtime event types. Re-exports `chat` types for compatibility |
@@ -190,6 +190,16 @@ A new task's branch starts from the project's target branch as the remote has it
 
 A project runs `MaxConcurrent` tasks at once, but a task that has finished and waits on the owner holds no slot, so the next one starts from the default branch without the first one's work. Set `Project.Serial` to make the project's ship tasks wait for each other's result: while one is `review_ready` or `needs_decision`, no queued ship task of that project starts. It is off by default, and a scout neither holds nor waits. `Store.SerialHold` says which task a queued one waits on.
 
+A task that should exist but not start yet, because it waits for another issue say, is created held. It has an ID, a history and a reason with structured data, but the scheduler leaves it alone until the application releases it:
+
+```go
+task, created, err := store.CreateHeldTask(ctx, newTask, fleet.Hold{Reason: "waiting on #309", Data: blockers}) // created is false if the issue already has an unfinished task
+store.UpdateHold(ctx, task.ID, fleet.Hold{Reason: "waiting on #310", Data: blockers})
+store.ReleaseTask(ctx, task.ID, fleet.Release{Goal: &goal}) // one caller succeeds; the others get ErrNotHeld
+```
+
+`Commander.Hold` and `Commander.Release` do the same with an audit entry. See [docs/fleet-held-tasks.md](docs/fleet-held-tasks.md) for the rules, and for moving over from a status of your own.
+
 In `direct-pr` mode a task is done once its pull request is open, so a serial project's next task starts before that pull request merges unless `Deliverer.DirectPRDoneOnMerge` is set (see below).
 
 After the agent finishes, `fleet.Verifier` runs the project's `VerifyCommands` in the task's worktree and judges by exit code alone. A failure is sent back to the same agent session with the failing command and its output, up to `MaxRetries` times, then the task becomes `needs_decision`. A scout is checked for a non-empty report and an untouched checkout. Every check is stored in `fleet_verifications`.
@@ -267,9 +277,33 @@ go rec.Run(ctx)
 | its pull request was closed without merging, and its issue was closed | `cancelled` | `cancelled` |
 | no open pull request, and its issue was closed | `cancelled` | `cancelled` |
 
-Queued, running and verifying tasks are never touched, nor is any checkout or branch. When GitHub cannot be reached nothing changes. Each change is written to the task's event log as `reconcile.applied`.
+Held, queued, running and verifying tasks are never touched, nor is any checkout or branch. When GitHub cannot be reached nothing changes. Each change is written to the task's event log as `reconcile.applied`.
 
-`Scheduler.Run` begins with `Runner.Recover`, which reconciles stored state with reality after a crash or restart: a task stored as running with no process behind it is marked dead and moved to `needs_decision` with its session intact, an agent process that outlived the host is stopped, and checkouts that no unfinished task owns are reported (never deleted). Set `Scheduler.OnRecovery` to receive the report.
+`Scheduler.Run` begins with `Runner.Recover`, which reconciles stored state with reality after a crash or restart: a task stored as running with no process behind it is marked dead and moved to `needs_decision` with its session intact, an agent process that outlived the host is stopped, and checkouts that no unfinished task owns are reported (never deleted) with their size and, in `KeepReason`, what stands in the way of reclaiming them. Set `Scheduler.OnRecovery` to receive the report.
+
+#### Reclaiming checkouts
+
+`fleet.Reclaimer` removes the checkouts of tasks that have ended. It is off until the application turns it on:
+
+```go
+sched.Reclaimer = &fleet.Reclaimer{
+    Policy: fleet.ReclaimPolicy{
+        Automatic: true,                // passes run with Scheduler.Run: at start, then every Interval (6 hours)
+        Done:      7 * 24 * time.Hour,  // the defaults, written out; negative means never
+        LocalOnlyDone: 14 * 24 * time.Hour, // keep it in step with how long you check for a push
+        Cancelled: 14 * 24 * time.Hour,
+        Failed:    14 * 24 * time.Hour,
+    },
+    OnReclaim: func(r fleet.ReclaimReport) { /* log r.Removed(), r.Kept(), r.FreedBytes() */ },
+}
+
+preview, err := cmd.PreviewReclaim(ctx, fleet.ReclaimRequest{})  // every checkout with size, action and reason; changes nothing
+report, err := cmd.Reclaim(ctx, me, fleet.ReclaimRequest{ProjectID: "app"}) // or TaskID; works without Automatic
+```
+
+`ReclaimRequest.IgnoreRetention` waives the retention period and nothing else. A checkout is removed only when its task is done, cancelled or failed and nothing is working on it, it has no uncommitted or untracked changes, its commit is on a local or remote-tracking branch, and a failed task still has the branch a retry would start from. Ignored files do not count: they are deleted with the checkout, so a file such as an ignored `.env` goes too. Anything else is kept for as long as that holds, and reported with its reason and size. Checkouts of unfinished tasks are never touched.
+
+Only the checkout is removed, with `git worktree remove`; the branch stays and a retried task gets a new checkout of it. What an interrupted `git worktree add` left behind (`locked initializing`) is recognised and removed as well, unless it holds a file that git did not put there. If the task never recorded its branch, the empty branch that attempt made goes with it, because it would block a retry. Removals are written to the task's event log as `worktree.reclaimed`, and a checkout kept past its period as `worktree.kept`.
 
 ### Operating the fleet
 
@@ -288,6 +322,7 @@ cmd.Merge(ctx, me, task.ID)    // also merges the PR of a finished direct-pr tas
 cmd.Cancel(ctx, me, task.ID, "")
 cmd.Retry(ctx, me, task.ID)
 cmd.Pass(ctx, me, task.ID)     // wave a needs_decision task through to review
+cmd.Reclaim(ctx, me, fleet.ReclaimRequest{TaskID: task.ID}) // remove an ended task's checkout if nothing is lost
 cmd.Discard(ctx, me, task.ID)  // cancel and remove the checkout; the branch is kept
                                // a task that failed before recording a checkout: what the attempt left is removed, branch included
 
@@ -318,7 +353,7 @@ notifier.SetMode(ctx, fleet.NotifyAFK, &fleet.AFKGrant{
 summary, err := notifier.Back(ctx) // what was handled and what was held
 ```
 
-Task lifecycle: `queued → running → verifying → review_ready → done`, with `needs_decision`, `failed` and `cancelled` as the exits. `fleet.CanTransition` holds the full table; an illegal change returns a `*fleet.TransitionError`.
+Task lifecycle: `queued → running → verifying → review_ready → done`, with `needs_decision`, `failed` and `cancelled` as the exits. A task can also begin as `held`, which leads to `queued` or `cancelled`. `fleet.CanTransition` holds the full table; an illegal change returns a `*fleet.TransitionError`.
 
 ## Git Integration
 

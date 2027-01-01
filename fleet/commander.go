@@ -57,6 +57,9 @@ const (
 	CmdMerge           = "merge"
 	CmdDiscard         = "discard"
 	CmdPass            = "pass"
+	CmdReclaim         = "reclaim"
+	CmdHold            = "hold"
+	CmdRelease         = "release"
 )
 
 // EventDiscarded is recorded when a task's result is thrown away.
@@ -154,25 +157,16 @@ func (c *Commander) Dispatch(ctx context.Context, actor Actor, req DispatchReque
 	}
 	var (
 		task   Task
-		err    error
 		detail = firstLine(req.Goal, 200)
 	)
 	if req.Issue > 0 {
 		detail = fmt.Sprintf("issue #%d", req.Issue)
 	}
-	if req.Shape == "" || req.Shape == ShapeShip {
-		project, perr := c.Store.GetProject(ctx, req.ProjectID)
-		switch {
-		case perr != nil:
-			return Task{}, c.audit(ctx, actor, CmdDispatch, req.ProjectID, "", detail, perr)
-		case project.hasVerifyCommands():
-		case !req.AllowUnverified:
-			refused := fmt.Errorf("%w: %s", ErrNoVerifyCommands, project.ID)
-			return Task{}, c.audit(ctx, actor, CmdDispatch, req.ProjectID, "", detail, refused)
-		default:
-			detail += unverifiedNote
-		}
+	note, err := c.checkVerifiable(ctx, req.ProjectID, req.Shape, req.AllowUnverified)
+	if err != nil {
+		return Task{}, c.audit(ctx, actor, CmdDispatch, req.ProjectID, "", detail, err)
 	}
+	detail += note
 	if req.Issue > 0 {
 		task, err = c.issues().Dispatch(ctx, req.ProjectID, req.Issue, DispatchOptions{Shape: req.Shape, Model: req.Model, Priority: req.Priority, Budget: req.Budget})
 	} else {
@@ -184,6 +178,67 @@ func (c *Commander) Dispatch(ctx context.Context, actor Actor, req DispatchReque
 		c.Scheduler.Kick()
 	}
 	return task, c.audit(ctx, actor, CmdDispatch, req.ProjectID, task.ID, detail, err)
+}
+
+// checkVerifiable refuses a ship task for a project that has nothing to
+// accept it with, unless that is allowed. note is what to add to the audit
+// detail when it was.
+func (c *Commander) checkVerifiable(ctx context.Context, projectID string, shape Shape, allow bool) (note string, err error) {
+	if shape != "" && shape != ShapeShip {
+		return "", nil
+	}
+	project, err := c.Store.GetProject(ctx, projectID)
+	switch {
+	case err != nil:
+		return "", err
+	case project.hasVerifyCommands():
+		return "", nil
+	case !allow:
+		return "", fmt.Errorf("%w: %s", ErrNoVerifyCommands, project.ID)
+	}
+	return unverifiedNote, nil
+}
+
+// HoldRequest describes a task to create without scheduling it.
+type HoldRequest struct {
+	Task NewTask
+	Hold Hold
+	// AllowUnverified is as in DispatchRequest.
+	AllowUnverified bool
+}
+
+// Hold creates a held task, or returns the unfinished task its source
+// already has, with created false. See Store.CreateHeldTask. A ship task is
+// refused for lack of VerifyCommands as Dispatch would refuse it.
+func (c *Commander) Hold(ctx context.Context, actor Actor, req HoldRequest) (task Task, created bool, err error) {
+	if err := c.check(actor); err != nil {
+		return Task{}, false, err
+	}
+	detail := firstLine(req.Task.Goal, 200)
+	if req.Task.Source.Kind == SourceIssue {
+		detail = fmt.Sprintf("issue #%d", req.Task.Source.IssueNumber)
+	}
+	note, err := c.checkVerifiable(ctx, req.Task.ProjectID, req.Task.Shape, req.AllowUnverified)
+	if err == nil {
+		detail += note
+		if task, created, err = c.Store.CreateHeldTask(ctx, req.Task, req.Hold); err == nil && !created {
+			detail += " [existing task returned]"
+		}
+	}
+	return task, created, c.audit(ctx, actor, CmdHold, req.Task.ProjectID, task.ID, detail, err)
+}
+
+// Release queues a held task and nudges the scheduler to look at it. See
+// Store.ReleaseTask.
+func (c *Commander) Release(ctx context.Context, actor Actor, taskID string, rel Release) (Task, error) {
+	if err := c.check(actor); err != nil {
+		return Task{}, err
+	}
+	task, err := c.Store.ReleaseTask(ctx, taskID, rel)
+	if err == nil && c.Scheduler != nil {
+		c.Scheduler.Kick()
+	}
+	return task, c.audit(ctx, actor, CmdRelease, c.projectOf(ctx, task, taskID), taskID, rel.Reason, err)
 }
 
 // Cancel stops a task for good. A task with a live agent is interrupted and
@@ -403,7 +458,40 @@ func (c *Commander) discardUnrecorded(ctx context.Context, task Task) (bool, err
 	return worktree.Discard(ctx, project.RepoPath, path, project.BranchName(task.ID), baseRef(ctx, project))
 }
 
+// Reclaim removes the checkouts of finished tasks that are safe to remove,
+// now, for one task, one project or the whole fleet. It follows the same
+// rules as the automatic passes and keeps what they would keep; only the
+// retention period can be waived, with ReclaimRequest.IgnoreRetention.
+// PreviewReclaim shows what it would do.
+func (c *Commander) Reclaim(ctx context.Context, actor Actor, req ReclaimRequest) (ReclaimReport, error) {
+	if err := c.check(actor); err != nil {
+		return ReclaimReport{}, err
+	}
+	reclaimer, err := c.reclaimer()
+	if err != nil {
+		return ReclaimReport{}, c.audit(ctx, actor, CmdReclaim, req.ProjectID, req.TaskID, "", err)
+	}
+	report, err := reclaimer.reclaim(ctx, req, actor.ID)
+	detail := fmt.Sprintf("removed %d, kept %d, freed %d bytes",
+		len(report.Removed()), len(report.Kept()), report.FreedBytes())
+	if req.IgnoreRetention {
+		detail += " [retention ignored]"
+	}
+	return report, c.audit(ctx, actor, CmdReclaim, req.ProjectID, req.TaskID, detail, err)
+}
+
 // ── queries ──────────────────────────────────────────────────────────────────
+
+// PreviewReclaim reports what Reclaim would do with the same request, and
+// changes nothing. It is also the list of checkouts taking up space: each
+// with its size and, when it is being kept, the reason.
+func (c *Commander) PreviewReclaim(ctx context.Context, req ReclaimRequest) (ReclaimReport, error) {
+	reclaimer, err := c.reclaimer()
+	if err != nil {
+		return ReclaimReport{}, err
+	}
+	return reclaimer.Preview(ctx, req)
+}
 
 // ListProjects returns every project.
 func (c *Commander) ListProjects(ctx context.Context) ([]Project, error) {
@@ -551,6 +639,9 @@ func (c *Commander) TaskDiff(ctx context.Context, taskID string) (TaskDiff, erro
 
 // DigestCounts is how many tasks are in each state that matters at a glance.
 type DigestCounts struct {
+	// Held counts tasks not to be scheduled yet. They are not in Queued and
+	// do not wait on the owner.
+	Held          int
 	Queued        int
 	Running       int // an agent is working, or its result is being verified
 	ReviewReady   int
@@ -564,6 +655,7 @@ type DigestCounts struct {
 func (c DigestCounts) WaitingOnOwner() int { return c.ReviewReady + c.NeedsDecision }
 
 func (c *DigestCounts) add(o DigestCounts) {
+	c.Held += o.Held
 	c.Queued += o.Queued
 	c.Running += o.Running
 	c.ReviewReady += o.ReviewReady
@@ -597,7 +689,7 @@ type Digest struct {
 	PendingWakes int
 }
 
-// Digest summarises the fleet: per project, how many tasks are queued,
+// Digest summarises the fleet: per project, how many tasks are held, queued,
 // running, awaiting review, awaiting a decision, and failed or done today,
 // with today's usage.
 func (c *Commander) Digest(ctx context.Context) (Digest, error) {
@@ -625,6 +717,8 @@ func (c *Commander) Digest(ctx context.Context) (Digest, error) {
 		}
 		today := t.FinishedAt != nil && !t.FinishedAt.Before(digest.DayStart)
 		switch t.Status {
+		case StatusHeld:
+			dc.Held++
 		case StatusQueued:
 			dc.Queued++
 		case StatusRunning, StatusVerifying:
@@ -675,6 +769,13 @@ func (c *Commander) runner() *Runner {
 		return c.Scheduler.Runner
 	}
 	return nil
+}
+
+func (c *Commander) reclaimer() (*Reclaimer, error) {
+	if c.Scheduler == nil {
+		return nil, errors.New("fleet: Commander.Scheduler is required to reclaim checkouts")
+	}
+	return c.Scheduler.reclaimer(), nil
 }
 
 func (c *Commander) deliverer() *Deliverer {

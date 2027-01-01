@@ -28,6 +28,9 @@ var (
 	ErrMainWorktree = errors.New("worktree: refusing to remove the main working tree")
 	// ErrNotWorktree is returned when a path is not a git worktree.
 	ErrNotWorktree = errors.New("worktree: not a git worktree")
+	// ErrNotInitializing is returned by RemoveUnfinished for a worktree whose
+	// creation did complete.
+	ErrNotInitializing = errors.New("worktree: checkout is not half-made")
 	// ErrBranchExists is returned by Create when the branch already exists.
 	ErrBranchExists = errors.New("worktree: branch already exists")
 	// ErrPathExists is returned when the target path exists and is not empty.
@@ -43,6 +46,11 @@ const gitTimeout = 60 * time.Second
 // sets no limit of its own. Checking out a tree takes time in proportion to
 // its size and the disk, unlike the short commands gitTimeout is for.
 const DefaultAddTimeout = 10 * time.Minute
+
+// removeTimeout bounds `git worktree remove`, which deletes a whole tree. An
+// interrupted removal leaves a checkout that looks like one with deleted
+// files, so it gets as long as making the checkout does.
+const removeTimeout = DefaultAddTimeout
 
 // cleanupTimeout bounds the tidying after a failed add. It runs on its own
 // clock, because the add usually failed by running out of time.
@@ -62,9 +70,22 @@ type Worktree struct {
 	Detached bool
 	// Locked reports that the worktree is locked against pruning.
 	Locked bool
+	// LockReason is the reason given when the worktree was locked, if any.
+	LockReason string
 	// Prunable reports that git considers the entry stale, typically because
 	// its directory no longer exists.
 	Prunable bool
+}
+
+// initializingReason is the lock git itself puts on a worktree while
+// `git worktree add` is filling it, and takes off when the add completes.
+const initializingReason = "initializing"
+
+// Initializing reports that `git worktree add` has not completed for this
+// worktree: it is still running, or it was killed and left a half-made
+// checkout behind.
+func (w Worktree) Initializing() bool {
+	return w.Locked && w.LockReason == initializingReason
 }
 
 // Layout places worktrees under a single root as <root>/<projectID>/<taskID>.
@@ -225,7 +246,7 @@ func Discard(ctx context.Context, repo, path, branch, base string) (bool, error)
 		return false, nil
 	}
 	if registered {
-		if out, err := git(ctx, repo, "worktree", "remove", "--force", "--force", path); err != nil && onDisk {
+		if out, err := gitWithin(ctx, repo, removeTimeout, "worktree", "remove", "--force", "--force", path); err != nil && onDisk {
 			return false, gitError("worktree remove", out, err)
 		}
 	}
@@ -302,7 +323,37 @@ func Remove(ctx context.Context, path string, force bool) error {
 		args = append(args, "--force")
 	}
 	args = append(args, top)
-	if out, err := git(ctx, main, args...); err != nil {
+	if out, err := gitWithin(ctx, main, removeTimeout, args...); err != nil {
+		return gitError("worktree remove", out, err)
+	}
+	return nil
+}
+
+// RemoveUnfinished removes a checkout whose `git worktree add` never
+// completed (see Worktree.Initializing), overriding the lock the add left.
+// The branch is kept. Any other worktree is refused: with ErrNotWorktree
+// when it is not registered, ErrNotInitializing when it is complete.
+//
+// It does not look at what the checkout holds, and it cannot tell an add
+// that was killed from one still running; both are the caller's to rule out.
+func RemoveUnfinished(ctx context.Context, repo, path string) error {
+	wt, err := find(ctx, repo, path)
+	if err != nil {
+		return err
+	}
+	if wt.Main {
+		return fmt.Errorf("%w: %s", ErrMainWorktree, path)
+	}
+	if !wt.Initializing() {
+		return fmt.Errorf("%w: %s", ErrNotInitializing, path)
+	}
+	// An add killed before it wrote the checkout's .git file leaves an empty
+	// directory, which git refuses to remove. This deletes nothing else: it
+	// fails on a directory that has anything in it.
+	_ = os.Remove(path)
+	// Twice --force unlocks and removes in one step, so a removal that fails
+	// leaves the lock, and with it the sign of what this checkout is.
+	if out, err := gitWithin(ctx, repo, removeTimeout, "worktree", "remove", "--force", "--force", wt.Path); err != nil {
 		return gitError("worktree remove", out, err)
 	}
 	return nil
@@ -389,7 +440,7 @@ func parseList(out string) []Worktree {
 		case "detached":
 			cur.Detached = true
 		case "locked":
-			cur.Locked = true
+			cur.Locked, cur.LockReason = true, value
 		case "prunable":
 			cur.Prunable = true
 		}

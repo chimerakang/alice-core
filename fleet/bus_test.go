@@ -233,6 +233,7 @@ func TestBus_CarriesStatusLivenessVerificationAndWakes(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.scan(e.watcher()) // raises the review_ready wake
+	mustHold(t, e.store, NewTask{}, Hold{})
 	for _, kind := range []string{EventStartupResumed, EventStartupResumeCapped} {
 		if _, err := e.store.AppendEvent(ctx, task.ID, kind, nil); err != nil {
 			t.Fatal(err)

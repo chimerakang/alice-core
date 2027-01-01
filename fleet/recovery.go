@@ -22,7 +22,7 @@ type RecoveryReport struct {
 	// them. Each has been moved to needs_decision.
 	Recovered []RecoveredTask
 	// Orphans are checkouts under the worktree root that no unfinished task
-	// owns. They are reported, never removed.
+	// owns. They are reported, never removed; that is the Reclaimer's job.
 	Orphans []OrphanWorktree
 	// MissingWorktrees are unfinished tasks whose recorded checkout is gone.
 	// Running such a task again re-attaches its branch if the branch survives.
@@ -55,7 +55,20 @@ type OrphanWorktree struct {
 	// Dirty reports uncommitted or untracked changes: work that would be
 	// lost if the checkout were removed.
 	Dirty bool
+	// KeepReason says why a Reclaimer would not remove this checkout even
+	// after its retention period. Empty when nothing stands in the way.
+	KeepReason string
+	// SizeBytes is the size of the files in it, or -1 when it could not be
+	// measured in the time recovery allows itself (see recoveryDetailBudget).
+	SizeBytes int64
 }
+
+// recoveryDetailBudget bounds how long Recover spends working out the
+// KeepReason and SizeBytes of all orphans together: nothing is scheduled
+// until it returns. Commander.PreviewReclaim has no such limit.
+const recoveryDetailBudget = 15 * time.Second
+
+const keepNotChecked = "not checked: recovery ran out of time"
 
 // Empty reports whether recovery found nothing to act on or report.
 func (r RecoveryReport) Empty() bool {
@@ -209,37 +222,18 @@ func (r *Runner) reconcileWorktrees(ctx context.Context, report *RecoveryReport)
 	if err != nil {
 		return err
 	}
+	detailCtx, cancel := context.WithTimeout(ctx, recoveryDetailBudget)
+	defer cancel()
 	for _, project := range projects {
-		// What git knows about, keyed by path.
-		known := map[string]worktree.Worktree{}
-		if list, err := worktree.List(ctx, project.RepoPath); err != nil {
-			report.Problems = append(report.Problems, fmt.Sprintf("project %s: list worktrees: %v", project.ID, err))
-		} else {
-			for _, wt := range list {
-				known[canonicalPath(wt.Path)] = wt
-			}
-		}
-
-		dir := filepath.Join(root, project.ID)
-		entries, err := os.ReadDir(dir)
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			report.Problems = append(report.Problems, fmt.Sprintf("project %s: read %s: %v", project.ID, dir, err))
-			continue
-		}
-		for _, entry := range entries {
-			if !entry.IsDir() {
-				continue
-			}
-			path := filepath.Join(dir, entry.Name())
-			task, exists := byID[entry.Name()]
+		checkouts, problems := listCheckouts(ctx, root, project)
+		report.Problems = append(report.Problems, problems...)
+		for _, c := range checkouts {
+			task, exists := byID[c.taskID]
 			if exists && task.ProjectID == project.ID && !task.Status.IsTerminal() {
 				continue // owned by an unfinished task
 			}
 
-			orphan := OrphanWorktree{ProjectID: project.ID, TaskID: entry.Name(), Path: path}
+			orphan := OrphanWorktree{ProjectID: project.ID, TaskID: c.taskID, Path: c.path}
 			switch {
 			case !exists:
 				orphan.Reason = "no such task"
@@ -248,24 +242,73 @@ func (r *Runner) reconcileWorktrees(ctx context.Context, report *RecoveryReport)
 			default:
 				orphan.Reason = "task is " + string(task.Status)
 			}
-			if wt, ok := known[canonicalPath(path)]; ok {
-				orphan.Branch = wt.Branch
-				if dirty, err := worktree.IsDirty(ctx, path); err == nil {
+			if c.registered {
+				orphan.Branch = c.worktree.Branch
+				if dirty, err := worktree.IsDirty(ctx, c.path); err == nil {
 					orphan.Dirty = dirty
 				}
 			} else {
 				orphan.Reason += "; not a registered git worktree"
 				// Not a checkout git tracks, so "dirty" has no git meaning.
 				// Anything in it is still unaccounted for.
-				if inner, err := os.ReadDir(path); err == nil && len(inner) > 0 {
+				if inner, err := os.ReadDir(c.path); err == nil && len(inner) > 0 {
 					orphan.Dirty = true
 				}
 			}
+			if !exists || task.ProjectID != project.ID {
+				orphan.KeepReason = keepNoTask
+			} else {
+				orphan.KeepReason = whyKeep(detailCtx, project, task, c)
+				if orphan.KeepReason != "" && detailCtx.Err() != nil {
+					orphan.KeepReason = keepNotChecked
+				}
+			}
+			orphan.SizeBytes = dirSize(detailCtx, c.path)
 			report.Orphans = append(report.Orphans, orphan)
 		}
 	}
 	sort.SliceStable(report.Orphans, func(i, j int) bool { return report.Orphans[i].Path < report.Orphans[j].Path })
 	return nil
+}
+
+// checkout is a directory under the worktree root, where a task's checkout
+// would be.
+type checkout struct {
+	// taskID is the task the path names, whether or not such a task exists.
+	taskID string
+	path   string
+	// registered is true when git lists the path as a worktree of the
+	// project's repository; worktree is then that entry.
+	registered bool
+	worktree   worktree.Worktree
+}
+
+// listCheckouts returns the directories under root that belong to a project,
+// and what could not be read.
+func listCheckouts(ctx context.Context, root string, project Project) (found []checkout, problems []string) {
+	dir := filepath.Join(root, project.ID)
+	entries, err := os.ReadDir(dir)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		problems = append(problems, fmt.Sprintf("project %s: read %s: %v", project.ID, dir, err))
+	}
+	// What git knows about, keyed by path.
+	known := map[string]worktree.Worktree{}
+	if list, err := worktree.List(ctx, project.RepoPath); err != nil {
+		problems = append(problems, fmt.Sprintf("project %s: list worktrees: %v", project.ID, err))
+	} else {
+		for _, wt := range list {
+			known[canonicalPath(wt.Path)] = wt
+		}
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		c := checkout{taskID: entry.Name(), path: filepath.Join(dir, entry.Name())}
+		c.worktree, c.registered = known[canonicalPath(c.path)]
+		found = append(found, c)
+	}
+	return found, problems
 }
 
 func canonicalPath(p string) string {

@@ -84,6 +84,47 @@ type Runner struct {
 
 	mu   sync.Mutex
 	runs map[string]*activeRun
+	// workspaces holds the tasks whose checkout is being made or removed.
+	// Each channel is closed when that is over.
+	workspaces map[string]chan struct{}
+}
+
+// tryClaimWorkspace claims the right to make or remove a task's checkout.
+// It never waits: when someone else holds the claim, release is nil and busy
+// is closed once they let go. Claims are per task, so a slow checkout for
+// one task never holds up another in the same repository.
+func (r *Runner) tryClaimWorkspace(taskID string) (release func(), busy <-chan struct{}) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if held, ok := r.workspaces[taskID]; ok {
+		return nil, held
+	}
+	if r.workspaces == nil {
+		r.workspaces = make(map[string]chan struct{})
+	}
+	done := make(chan struct{})
+	r.workspaces[taskID] = done
+	return func() {
+		r.mu.Lock()
+		delete(r.workspaces, taskID)
+		r.mu.Unlock()
+		close(done)
+	}, nil
+}
+
+// claimWorkspace is tryClaimWorkspace, waiting for its turn.
+func (r *Runner) claimWorkspace(ctx context.Context, taskID string) (release func(), err error) {
+	for {
+		release, busy := r.tryClaimWorkspace(taskID)
+		if release != nil {
+			return release, nil
+		}
+		select {
+		case <-busy:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 }
 
 // Runner defaults.
@@ -535,6 +576,14 @@ func (r *Runner) execute(ctx context.Context, task *Task, fresh bool, opts RunOp
 // prepareWorkspace makes sure the task has a checkout and returns its path.
 // An existing checkout is reused, so a resumed task sees its earlier work.
 func (r *Runner) prepareWorkspace(ctx context.Context, project Project, task *Task) (string, error) {
+	// A Reclaimer may be removing this very checkout: a failed task can be
+	// retried at any moment. Wait for it, then make the checkout again.
+	release, err := r.claimWorkspace(ctx, task.ID)
+	if err != nil {
+		return "", err
+	}
+	defer release()
+
 	path := task.WorktreePath
 	branch := task.Branch
 	if path == "" {

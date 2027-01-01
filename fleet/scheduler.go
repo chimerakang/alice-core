@@ -46,6 +46,10 @@ type Scheduler struct {
 	// it once, before the first scheduling pass, when there is anything to
 	// report.
 	OnRecovery func(RecoveryReport)
+	// Reclaimer, when set, removes the checkouts of finished tasks. Run
+	// starts its periodic passes if its policy is Automatic; Commander uses
+	// it for passes asked for by hand.
+	Reclaimer *Reclaimer
 
 	mu             sync.Mutex
 	base           context.Context         // the context Run was given; background work lives as long as it does
@@ -107,6 +111,16 @@ func (s *Scheduler) Run(ctx context.Context) error {
 		go func() {
 			defer s.wg.Done()
 			s.refreshCodexQuota(ctx)
+		}()
+	}
+
+	if s.Reclaimer != nil && s.Reclaimer.Policy.Automatic {
+		// In the background: measuring and removing large checkouts must
+		// not hold up the queue.
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			_ = s.reclaimer().Run(ctx)
 		}()
 	}
 
@@ -449,6 +463,33 @@ func (s *Scheduler) verifier() *Verifier {
 		return &v
 	}
 	return s.Verifier
+}
+
+// reclaimer returns the Reclaimer to use, with what it leaves unset taken
+// from the scheduler. A scheduler without one gets one that only acts when
+// asked to.
+func (s *Scheduler) reclaimer() *Reclaimer {
+	var r Reclaimer
+	if s.Reclaimer != nil {
+		r = *s.Reclaimer
+	}
+	if r.Store == nil {
+		r.Store = s.Store
+	}
+	if r.Runner == nil {
+		r.Runner = s.Runner
+	}
+	r.busy = s.working
+	return &r
+}
+
+// working reports whether this scheduler is still carrying a task through
+// its cycle, which outlasts the agent's run.
+func (s *Scheduler) working(taskID string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.inflight[taskID]
+	return ok
 }
 
 func (s *Scheduler) maxConcurrent() int {

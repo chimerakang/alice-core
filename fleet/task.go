@@ -42,6 +42,9 @@ type Source struct {
 type Status string
 
 const (
+	// StatusHeld: accepted, but not to be scheduled until it is released.
+	// See Store.CreateHeldTask.
+	StatusHeld Status = "held"
 	// StatusQueued: accepted, waiting for a slot.
 	StatusQueued Status = "queued"
 	// StatusRunning: an agent is working on it.
@@ -87,13 +90,16 @@ func (l Liveness) Valid() bool {
 
 // AllStatuses lists every status, in lifecycle order.
 var AllStatuses = []Status{
-	StatusQueued, StatusRunning, StatusVerifying, StatusReviewReady,
+	StatusHeld, StatusQueued, StatusRunning, StatusVerifying, StatusReviewReady,
 	StatusNeedsDecision, StatusDone, StatusFailed, StatusCancelled,
 }
 
 // transitions is the complete set of legal status changes. Anything not
 // listed is rejected.
 var transitions = map[Status][]Status{
+	// What held the task back is over, or the owner withdraws it. Only
+	// Store.ReleaseTask makes the first change. Nothing leads back to held.
+	StatusHeld: {StatusQueued, StatusCancelled},
 	// A slot opens, or the owner withdraws the task before it starts.
 	StatusQueued: {StatusRunning, StatusCancelled},
 	// The agent finishes, dies, asks a question, or is stopped.
@@ -197,6 +203,8 @@ type Task struct {
 	Status Status
 	// StatusReason says why the task is in its current status.
 	StatusReason string
+	// Hold is why the task is held; nil unless Status is StatusHeld.
+	Hold *Hold
 	// Liveness is what is known about the task's agent process.
 	Liveness Liveness
 
@@ -315,7 +323,9 @@ type TaskFilter struct {
 	ProjectID string
 	// Statuses restricts to the given statuses when not empty.
 	Statuses []Status
-	Order    TaskOrder
+	// Hold restricts to held tasks that match it when not nil.
+	Hold  *HoldFilter
+	Order TaskOrder
 	// Limit caps the result when positive.
 	Limit int
 }
