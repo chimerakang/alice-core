@@ -194,6 +194,36 @@ In `direct-pr` mode a task is done once its pull request is open, so a serial pr
 
 After the agent finishes, `fleet.Verifier` runs the project's `VerifyCommands` in the task's worktree and judges by exit code alone. A failure is sent back to the same agent session with the failing command and its output, up to `MaxRetries` times, then the task becomes `needs_decision`. A scout is checked for a non-empty report and an untouched checkout. Every check is stored in `fleet_verifications`.
 
+#### Per-project environment
+
+By default an agent inherits the host process's environment (minus the variables Claude Code uses to detect nesting), and verify commands inherit it unchanged. To run a project's tasks with another `PATH` or other variables, give the runner an `Environments`:
+
+```go
+envs := fleet.NewEnvironments(func(ctx context.Context, p fleet.Project, t fleet.Task, base []string) ([]string, error) {
+    dirs, err := toolDirs(ctx, p.ID) // your own settings
+    if err != nil {
+        return nil, err // the task stops with this as its reason
+    }
+    if len(dirs) == 0 {
+        return base, nil // nothing configured for this project
+    }
+    path := strings.Join(append(dirs, os.Getenv("PATH")), string(os.PathListSeparator))
+    return append(base, "PATH="+path), nil // the last entry for a name wins
+})
+runner.Environments = envs
+verifier.Environments = envs // a Scheduler fills this in when it is nil
+```
+
+- **What to return.** The complete environment. `base` is what the agent would get without the function, so a small change is `base` plus entries. Returning an empty list or a malformed entry is an error.
+- **One environment per run.** The function is called at the start of every agent run, including follow-ups and retries, and the verification after that run reuses the result. A changed setting therefore takes effect at the next run. Only when that result is gone (`Verify` called after a restart, say) is the function asked again.
+- **Cleaning.** alice-core removes the nesting-detection variables from whatever is returned and sets its own switches (`ALICE_SKIP_HOOKS`) last. With `Environments` set, verify commands get this cleaned environment too, even for a project that returns `base`.
+- **Failure.** If the environment cannot be prepared before an agent run, no agent starts and the task is `failed`. If it happens before verification, no check runs and the task is `needs_decision`, which keeps the work and session. Neither falls back to the host's environment.
+- **Backends.** Claude and Codex Scouts are both started with it. Codex decides by its own `shell_environment_policy` which variables its shell commands see. A Scout's acceptance checks are made by Fleet itself and run no project command, so it does not apply to them, nor to Fleet's own `git` and `gh` calls or the Codex quota probe, which belongs to no project.
+- **Finding the agent.** The agent binary is looked up in the host's `PATH`, not the project's. Set `Runner.Binary` to a path if the host cannot find it.
+- **What is recorded.** Each preparation writes an `environment.prepared` event: `for` (`agent` or `verify`), `applied`, and the names of variables `set` and `removed`. Values are never written. An error returned by the function is stored as the task's reason, so keep values out of it. Output that an agent or a verify command prints is recorded as always: a command that prints a variable puts its value in the record.
+
+**Secrets (alice#208).** Filtering is the embedding application's job, inside this function. alice-core passes on what it returns and cannot tell a secret from any other value. Because agent and verification share one environment, a secret meant only for a verify command would also reach the agent, before the owner has approved anything. Add only variables the project's settings explicitly list as available to its tasks. Note that `base` is the host's environment and may already hold the host's secrets; to give a task nothing that is not listed, build the result from an allowlist instead of appending to `base`. This controls environment variables only. It does not stop an agent from reading files such as the host's `config.json` or using a logged-in `gh`; that needs the other measures in #208.
+
 A verified ship task is then delivered as far as its trust mode allows. Set `Scheduler.Deliverer` to have this happen automatically:
 
 | Trust mode | After verification | `Deliverer.Approve` |
@@ -203,6 +233,8 @@ A verified ship task is then delivered as far as its trust mode allows. Set `Sch
 | `no-mistakes` | branch pushed, pull request opened, task waits | merges the pull request |
 
 Set `Deliverer.DirectPRDoneOnMerge` to make done mean merged in `direct-pr` mode: the task then waits as `review_ready` with its pull request open until `Approve` or `Merge` merges it, or until it is merged on GitHub and the `Reconciler` notices. A pull request closed without merging sends the task to `needs_decision`.
+
+A pull request is merged only after its checks on GitHub have finished and passed, or when it has none. While a check is still running or has failed, `Approve` and `Merge` leave the pull request and the task as they are and return a `*fleet.PullRequestChecksError`. It lists the names in `Pending` and `Failed`, matches `fleet.ErrChecksPending` and `fleet.ErrChecksFailed` with `errors.Is`, and the caller renders it for the user. A check that cannot be read also blocks the merge. Passing `VerifyCommands` locally does not show that CI will pass. A project can turn this off with `Project.SkipMergeChecks`.
 
 History is never rewritten: a plain push, then a fast-forward or a merge commit. A task that changed nothing, or whose changes include a secret file (`.env`, `*.pem`, `*.key`, SSH keys), is stopped and handed to the owner instead.
 

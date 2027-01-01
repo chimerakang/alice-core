@@ -15,6 +15,18 @@ type fakeForge struct {
 	merged   []int
 	openErr  error
 	mergeErr error
+	// checks is what PullRequestChecks reports; none by default.
+	checks     []Check
+	checksErr  error
+	checksAsks []int
+}
+
+func (f *fakeForge) PullRequestChecks(_ context.Context, _ string, number int) ([]Check, error) {
+	f.checksAsks = append(f.checksAsks, number)
+	if f.checksErr != nil {
+		return nil, f.checksErr
+	}
+	return f.checks, nil
 }
 
 func (f *fakeForge) OpenPullRequest(_ context.Context, _ string, pr PullRequest) (string, int, error) {

@@ -76,6 +76,11 @@ type Runner struct {
 	// *BudgetError once the task, its project's day, or the fleet's day has
 	// reached its limit. The Scheduler and Watcher enforce the same policy.
 	Budget *Budget
+	// Environments, when set, prepares the environment each agent runs with,
+	// on every backend, from the task's project. A run whose environment
+	// cannot be prepared fails; it never falls back to the host's. Give the
+	// Verifier the same value. Nil runs agents with client.CLIEnv.
+	Environments *Environments
 
 	mu   sync.Mutex
 	runs map[string]*activeRun
@@ -256,6 +261,9 @@ func (r *Runner) Run(ctx context.Context, taskID string, opts RunOptions) (RunRe
 	if err != nil {
 		end = runEnd{status: StatusFailed, reason: err.Error()}
 	}
+	if end.status != StatusVerifying {
+		r.Environments.forget(taskID)
+	}
 
 	finalCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
@@ -339,6 +347,18 @@ func (r *Runner) execute(ctx context.Context, task *Task, fresh bool, opts RunOp
 	if task.Shape == ShapeScout && strings.TrimSpace(r.ReportRoot) == "" {
 		return runEnd{}, errors.New("fleet: Runner.ReportRoot is required to run scout tasks")
 	}
+	env := client.CLIEnv()
+	if r.Environments.enabled() {
+		prepared, err := r.Environments.forRun(ctx, project, *task)
+		if ctx.Err() != nil {
+			return runEnd{status: StatusNeedsDecision, reason: runnerStoppedPrefix + ctx.Err().Error()}, nil
+		}
+		if err != nil {
+			return runEnd{}, err
+		}
+		env = prepared.vars
+		r.record(ctx, task.ID, EventEnvironment, prepared.event(environmentForAgent))
+	}
 	dir, err := r.prepareWorkspace(ctx, task.deliveryProject(project), task)
 	if err != nil {
 		return runEnd{}, fmt.Errorf("prepare workspace: %w", err)
@@ -395,7 +415,7 @@ func (r *Runner) execute(ctx context.Context, task *Task, fresh bool, opts RunOp
 
 	cmd, cancel := process.Command(ctx, process.Options{
 		Dir:       dir,
-		Env:       client.CLIEnv(),
+		Env:       env,
 		Timeout:   timeout,
 		LogPrefix: "fleet.run",
 		// The prompt is in the task record; keep it out of the process log.

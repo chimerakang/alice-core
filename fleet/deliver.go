@@ -24,6 +24,12 @@ import (
 // The mode is the one copied onto the task at dispatch; changing the project
 // afterwards does not change it. History is never rewritten: no force push,
 // no rebase, only a fast-forward or a merge commit.
+//
+// A pull request is merged only once its checks on the forge have all passed
+// (or it has none): Approve and Merge return a *PullRequestChecksError, and
+// leave the task as it was, while any check is still running or has failed.
+// Passing the project's verification commands locally is not the same as CI
+// passing. A project turns this off with SkipMergeChecks.
 type Deliverer struct {
 	// Store holds the tasks. Required.
 	Store *Store
@@ -253,6 +259,9 @@ func (d *Deliverer) Approve(ctx context.Context, taskID, approver string) (Task,
 		if task.PRNumber == 0 {
 			return Task{}, fmt.Errorf("%w: task %s has no pull request yet; deliver it first", ErrNothingToApprove, taskID)
 		}
+		if err := d.checksPassed(ctx, task, project); err != nil {
+			return Task{}, err
+		}
 		if err := d.forge().MergePullRequest(ctx, task.WorktreePath, task.PRNumber); err != nil {
 			return Task{}, err
 		}
@@ -260,6 +269,9 @@ func (d *Deliverer) Approve(ctx context.Context, taskID, approver string) (Task,
 	case TrustDirectPR:
 		if task.PRNumber == 0 {
 			return Task{}, fmt.Errorf("%w: %s mode has no approval step before its pull request is opened", ErrNothingToApprove, task.TrustMode)
+		}
+		if err := d.checksPassed(ctx, task, project); err != nil {
+			return Task{}, err
 		}
 		if err := d.forge().MergePullRequest(ctx, task.WorktreePath, task.PRNumber); err != nil {
 			return Task{}, err
@@ -302,6 +314,13 @@ func (d *Deliverer) Merge(ctx context.Context, taskID, approver string) (Task, e
 			return Task{}, err
 		}
 	}
+	project, err := d.Store.GetProject(ctx, task.ProjectID)
+	if err != nil {
+		return Task{}, err
+	}
+	if err := d.checksPassed(ctx, task, project); err != nil {
+		return Task{}, err
+	}
 	if err := d.forge().MergePullRequest(ctx, task.WorktreePath, task.PRNumber); err != nil {
 		return Task{}, err
 	}
@@ -313,6 +332,21 @@ func (d *Deliverer) Merge(ctx context.Context, taskID, approver string) (Task, e
 		return d.Store.Transition(recCtx, taskID, StatusDone, "approved by "+approver+": merged "+task.PRURL)
 	}
 	return d.Store.GetTask(recCtx, taskID)
+}
+
+// checksPassed asks the forge how the task's pull request checks stand, and
+// returns a *PullRequestChecksError when any is still running or has failed,
+// so that nothing is merged before CI has had its say. A pull request with
+// no checks passes. A project with SkipMergeChecks is not asked about.
+func (d *Deliverer) checksPassed(ctx context.Context, task Task, project Project) error {
+	if project.SkipMergeChecks {
+		return nil
+	}
+	checks, err := d.forge().PullRequestChecks(ctx, task.WorktreePath, task.PRNumber)
+	if err != nil {
+		return fmt.Errorf("fleet: read the checks of pull request #%d: %w", task.PRNumber, err)
+	}
+	return checksBlocking(task.PRNumber, task.PRURL, checks)
 }
 
 // fastForward moves the project's default branch to branch without creating
