@@ -396,7 +396,9 @@ func (c *Commander) Merge(ctx context.Context, actor Actor, taskID string) (Task
 // Discard throws a task's result away: the task is cancelled if it is not
 // already finished, and its checkout is removed even if it holds uncommitted
 // changes. The branch is kept, so committed work can still be recovered by
-// hand. A task with a live agent must be cancelled first.
+// hand; commits a contained task made but that were never delivered are not on
+// it, and go with the task's state directory. A task with a live agent must be
+// cancelled first.
 func (c *Commander) Discard(ctx context.Context, actor Actor, taskID string) (Task, error) {
 	if err := c.check(actor); err != nil {
 		return Task{}, err
@@ -420,6 +422,9 @@ func (c *Commander) discard(ctx context.Context, actor Actor, taskID string) (Ta
 	}
 	removed := false
 	if task.WorktreePath != "" {
+		if project, err := c.Store.GetProject(ctx, task.ProjectID); err == nil {
+			_, _, _ = restoreGitLink(ctx, project.RepoPath, task.WorktreePath)
+		}
 		switch err := worktree.Remove(ctx, task.WorktreePath, true); {
 		case err == nil:
 			removed = true
@@ -603,6 +608,12 @@ func (c *Commander) TaskDiff(ctx context.Context, taskID string) (TaskDiff, erro
 	if !live {
 		dir, head = project.RepoPath, "refs/heads/"+task.Branch
 	}
+	var own []string
+	if live {
+		if ctx, own, err = inOwnersGit(ctx, project, dir); err != nil {
+			return TaskDiff{}, fmt.Errorf("fleet: diff of task %s: %w", taskID, err)
+		}
+	}
 	project = task.deliveryProject(project)
 	base, err := runGit(ctx, dir, "merge-base", baseRef(ctx, project), head)
 	if err != nil {
@@ -626,7 +637,7 @@ func (c *Commander) TaskDiff(ctx context.Context, taskID string) (TaskDiff, erro
 	patch, err := process.RunOutput(ctx, process.Options{
 		Dir: dir, Timeout: gitTimeout, OutputLimit: MaxDiffBytes, LogPrefix: "fleet",
 		Env: append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "LC_ALL=C"),
-	}, "git", append([]string{"diff"}, target...)...)
+	}, "git", append(append(own, "diff"), target...)...)
 	if err != nil {
 		return TaskDiff{}, fmt.Errorf("fleet: diff of task %s: %w", taskID, err)
 	}

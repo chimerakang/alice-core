@@ -165,10 +165,23 @@ func (d *Deliverer) Deliver(ctx context.Context, taskID string) (Delivery, error
 		return block("no-mistakes mode requires verification commands, and project %s has none", project.ID)
 	}
 
-	if nested, err := d.Store.nestedRepository(ctx, task); err != nil {
-		return block("delivery failed: %v", err)
-	} else if nested != "" {
-		return block("refusing to deliver: %s is a git repository inside the checkout, and git would run what its configuration names outside the task's sandbox; remove it or deliver by hand", nested)
+	// Nothing below may commit anywhere but on the task's branch.
+	if _, _, err := restoreGitLink(ctx, project.RepoPath, task.WorktreePath); err != nil {
+		return block("refusing to deliver: %v", err)
+	}
+	if err := onBranch(ctx, task.WorktreePath, task.Branch); err != nil {
+		return block("refusing to deliver: %v", err)
+	}
+	// Looked for twice: the commits taken in may add one to the index.
+	for _, step := range []func() error{func() error { return nil }, func() error { return takeInCommits(ctx, project, task) }} {
+		if err := step(); err != nil {
+			return block("refusing to deliver: %v", err)
+		}
+		if nested, err := d.Store.nestedRepository(ctx, task); err != nil {
+			return block("delivery failed: %v", err)
+		} else if nested != "" {
+			return block("refusing to deliver: %s is a git repository inside the checkout, and git would run what its configuration names outside the task's sandbox; remove it or deliver by hand", nested)
+		}
 	}
 
 	// Whatever the agent left uncommitted is committed for it, so the branch
@@ -298,6 +311,12 @@ func (d *Deliverer) Approve(ctx context.Context, taskID, approver string) (Task,
 		gitCtx, err := d.gitContext(ctx, task)
 		if err != nil {
 			return Task{}, err
+		}
+		// A task that was never delivered may have commits of its own.
+		if info, err := os.Stat(task.WorktreePath); task.WorktreePath != "" && err == nil && info.IsDir() {
+			if err := takeInCommits(ctx, project, task); err != nil {
+				return Task{}, fmt.Errorf("fleet: approve task %s: %w", taskID, err)
+			}
 		}
 		if err := fastForward(gitCtx, project, task.Branch); err != nil {
 			return Task{}, err

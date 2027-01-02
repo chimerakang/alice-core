@@ -278,11 +278,12 @@ func TestContainment_LinksLeftForTheNextRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	task := e.task(NewTask{Goal: "g"})
-	ref := filepath.Join(e.repo, ".git", "logs", "refs", "heads", "alice", task.ID)
+	ref := filepath.Join(e.stateDir(task.ID), "git", "logs", "refs", "heads", "alice", task.ID)
+	index := filepath.Join(e.stateDir(task.ID), "git", "index")
 	e.agent(recordAgent + `
 rm -f "$CLAUDE_CONFIG_DIR/global.md" && ln -s '` + victim + `' "$CLAUDE_CONFIG_DIR/global.md"
 rm -rf "$GH_CONFIG_DIR" && ln -s '` + e.outside + `' "$GH_CONFIG_DIR"
-rm -f '` + ref + `' && ln -s '` + victim + `' '` + ref + `' && echo linked > linked.txt`)
+mkdir -p "$(dirname '` + ref + `')" && rm -f '` + ref + `' '` + index + `' && ln -s '` + victim + `' '` + index + `' && ln -s '` + victim + `' '` + ref + `' && echo linked > linked.txt`)
 	done := e.run(task.ID, RunOptions{}).Task
 	if checkoutFile(t, done, "linked.txt") == "" {
 		t.Fatal("the agent could not set up the test")

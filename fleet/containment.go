@@ -23,7 +23,9 @@ import (
 // environment built from an allow list:
 //
 //   - nothing outside the task's checkout, its state directory and its
-//     project's cache directory can be written;
+//     project's cache directory can be written. That includes the owner's
+//     repository: the task commits to one of its own, and delivery takes the
+//     commits of its branch from there;
 //   - credential stores, the system keychain and the host application's own
 //     secrets cannot be read, so there is no identity to write to a forge with;
 //   - unix sockets (ssh agent, Docker), Apple events, launch services, other
@@ -182,6 +184,7 @@ type stateDirs struct {
 	tmp   string
 	agent string // the agent's private configuration, with its sessions
 	gh    string
+	git   string // the repository the task works in; see taskGit
 }
 
 func (c *Containment) dirs(projectID, taskID string) (stateDirs, error) {
@@ -200,6 +203,7 @@ func (c *Containment) dirs(projectID, taskID string) (stateDirs, error) {
 	return stateDirs{
 		task: task, cache: filepath.Join(root, projectID, "cache"),
 		tmp: filepath.Join(task, "tmp"), agent: filepath.Join(task, "agent"), gh: filepath.Join(task, "gh"),
+		git: filepath.Join(task, "git"),
 	}, nil
 }
 
@@ -225,6 +229,15 @@ type sandboxRun struct {
 	// newAgentDir is true when the agent's directory did not exist before,
 	// so no earlier session can be resumed from it.
 	newAgentDir bool
+	// leave gives the checkout back to the owner's repository. Call it once
+	// nothing of the task's runs any more. Nil when it was never taken.
+	leave func()
+}
+
+func (s sandboxRun) release() {
+	if s.leave != nil {
+		s.leave()
+	}
 }
 
 // wrap turns a command into the same command under the sandbox. As without
@@ -378,8 +391,9 @@ func (c *Containment) agentCredentials(env map[string]string) error {
 
 // prepare creates the task's directories, builds its sandbox around vars,
 // the environment prepared for the task, and checks that the sandbox holds.
-// forAgent adds the agent's own credentials and configuration directory.
-func (c *Containment) prepare(ctx context.Context, task Task, dirs stateDirs, vars []string, forAgent bool) (sandboxRun, error) {
+// forAgent adds the agent's own credentials and configuration directory. The
+// checkout is then in the task's own repository until the result is released.
+func (c *Containment) prepare(ctx context.Context, project Project, task Task, dirs stateDirs, vars []string, forAgent bool) (sandboxRun, error) {
 	run := sandboxRun{dirs: dirs}
 	env := envMap(vars)
 	if forAgent {
@@ -416,7 +430,7 @@ func (c *Containment) prepare(ctx context.Context, task Task, dirs stateDirs, va
 	for _, p := range c.ExtraWrite {
 		writable = append(writable, c.expand(p))
 	}
-	git, err := gitWritable(ctx, task)
+	git, err := openTaskGit(ctx, project, task, run)
 	if err != nil {
 		return run, fmt.Errorf("%w: %v", ErrContainment, err)
 	}
@@ -426,8 +440,7 @@ func (c *Containment) prepare(ctx context.Context, task Task, dirs stateDirs, va
 	env["TMPDIR"] = dirs.tmp
 	env["GH_CONFIG_DIR"] = dirs.gh
 	env["GIT_TERMINAL_PROMPT"] = "0"
-	// No stored git identity, and no background maintenance of the shared
-	// object store.
+	// No stored git credentials, and no background maintenance.
 	for name := range env {
 		if strings.HasPrefix(name, "GIT_CONFIG") {
 			delete(env, name)
@@ -444,7 +457,25 @@ func (c *Containment) prepare(ctx context.Context, task Task, dirs stateDirs, va
 		env["CLAUDE_CODE_TMPDIR"] = dirs.tmp
 	}
 	run.env = envList(env)
-	return run, run.probe(ctx, task)
+	if err := run.probe(ctx, task, git.common); err != nil {
+		return run, err
+	}
+	run.leave = git.leave
+	if err := git.enter(); err != nil {
+		run.release()
+		return run, fmt.Errorf("%w: %v", ErrContainment, err)
+	}
+	if git.reused && forAgent {
+		// Best effort: without it the task sees the other branches as they
+		// were.
+		if bin, args, err := run.wrap("git", git.refreshArgs(task.Branch)...); err == nil {
+			_, _ = process.RunCombinedOutput(ctx, process.Options{
+				Dir: task.WorktreePath, Env: run.env, Timeout: gitTimeout, LogPrefix: "fleet",
+				LogLabel: "refresh refs (task " + task.ID + ")",
+			}, bin, args...)
+		}
+	}
+	return run, nil
 }
 
 // makeStateDirs creates the directories of a task, or puts back those the
@@ -483,22 +514,24 @@ func makeStateDirs(dirs stateDirs) (newAgentDir bool, err error) {
 }
 
 // probeScript tries what the sandbox must refuse, then what it must allow.
-// $1 is a file outside the task's reach, $2 one inside it.
+// $1 is a file outside the task's reach, $2 one inside it, $3 the owner's
+// object store.
 const probeScript = `if /bin/cat "$1" >/dev/null 2>&1; then exit 3; fi
 if (: >>"$1") 2>/dev/null; then exit 3; fi
+if (: >"$3/.fleet-probe") 2>/dev/null; then /bin/rm -f "$3/.fleet-probe"; exit 5; fi
 if ! /bin/ls . >/dev/null 2>&1; then exit 4; fi
 (: >"$2") 2>/dev/null || exit 4`
 
 // probe starts the sandbox once, before anything of the task's runs in it.
 // A launcher that cannot apply the policy, as inside another sandbox, or
 // that ignores it is found here and not by what the task gets away with.
-func (s sandboxRun) probe(ctx context.Context, task Task) error {
+func (s sandboxRun) probe(ctx context.Context, task Task, common string) error {
 	// Next to the tasks' directories, which each task is kept out of.
 	outside := filepath.Join(filepath.Dir(s.dirs.task), ".probe")
 	if err := os.WriteFile(outside, []byte("probe\n"), 0o600); err != nil {
 		return fmt.Errorf("%w: %v", ErrContainment, err)
 	}
-	bin, args, err := s.wrap("/bin/sh", "-c", probeScript, "sh", outside, filepath.Join(s.dirs.tmp, ".probe"))
+	bin, args, err := s.wrap("/bin/sh", "-c", probeScript, "sh", outside, filepath.Join(s.dirs.tmp, ".probe"), filepath.Join(common, "objects"))
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrContainment, err)
 	}
@@ -512,6 +545,8 @@ func (s sandboxRun) probe(ctx context.Context, task Task) error {
 		return nil
 	case errors.As(err, &exit) && exit.ExitCode() == 3:
 		return fmt.Errorf("%w: the sandbox does not keep the task out of other tasks' files", ErrContainment)
+	case errors.As(err, &exit) && exit.ExitCode() == 5:
+		return fmt.Errorf("%w: the sandbox lets the task write to the repository", ErrContainment)
 	case errors.As(err, &exit) && exit.ExitCode() == 4:
 		return fmt.Errorf("%w: the sandbox keeps the task out of its own checkout or state directory; check DenyRead", ErrContainment)
 	}
@@ -526,57 +561,6 @@ func envList(env map[string]string) []string {
 	}
 	sort.Strings(out)
 	return out
-}
-
-// gitPaths is the part of the shared repository a task's commits need.
-type gitPaths struct {
-	subpaths []string
-	literals []string
-	// protected must stay read-only inside the writable parts: they decide
-	// what the owner's own git later runs in this checkout.
-	protected []string
-}
-
-// gitWritable lets a task commit to its own branch and nothing else: the
-// repository's config, hooks and other branches stay read-only.
-func gitWritable(ctx context.Context, task Task) (gitPaths, error) {
-	var g gitPaths
-	out, err := runGit(ctx, task.WorktreePath, "rev-parse", "--path-format=absolute", "--git-common-dir", "--git-dir")
-	if err != nil {
-		return g, fmt.Errorf("inspect checkout: %s", orUnknown(out))
-	}
-	lines := strings.Split(out, "\n")
-	if len(lines) != 2 {
-		return g, fmt.Errorf("inspect checkout: unexpected output %q", out)
-	}
-	common, gitDir := realPath(lines[0]), realPath(lines[1])
-	if common == gitDir {
-		return g, errors.New("the checkout is the repository's main working tree")
-	}
-	// Nothing below is resolved any further: the task can write these paths,
-	// and a link it left at one must not widen what its next run may write.
-	g.subpaths = []string{filepath.Join(common, "objects"), gitDir}
-	if task.Branch != "" {
-		for _, ref := range []string{
-			filepath.Join(common, "refs", "heads", task.Branch),
-			filepath.Join(common, "logs", "refs", "heads", task.Branch),
-		} {
-			g.literals = append(g.literals, ref, ref+".lock")
-		}
-	}
-	// git takes this lock even when it has nothing to rewrite. packed-refs
-	// itself stays read-only, so no other branch can be moved.
-	g.literals = append(g.literals, filepath.Join(common, "packed-refs.lock"))
-	g.protected = []string{
-		filepath.Join(common, "objects"),
-		filepath.Join(common, "objects", "info", "alternates"),
-		gitDir,
-		filepath.Join(realPath(task.WorktreePath), ".git"),
-		filepath.Join(gitDir, "commondir"),
-		filepath.Join(gitDir, "gitdir"),
-		filepath.Join(gitDir, "config.worktree"),
-	}
-	return g, nil
 }
 
 func (c *Containment) expand(path string) string {
@@ -621,7 +605,7 @@ func (c *Containment) readFilter(path string) string {
 }
 
 // profile writes the sandbox policy. Later rules override earlier ones.
-func (c *Containment) profile(writable []string, git gitPaths) string {
+func (c *Containment) profile(writable []string, git taskGit) string {
 	var b strings.Builder
 	rule := func(action, op string, filters ...string) {
 		if len(filters) == 0 {
@@ -646,13 +630,14 @@ func (c *Containment) profile(writable []string, git gitPaths) string {
 	b.WriteString("(version 1)\n(allow default)\n")
 
 	b.WriteString("(deny file-write*)\n")
-	rule("allow", "file-write*", each("subpath", append(append([]string{}, writable...), git.subpaths...))...)
-	rule("allow", "file-write*", each("literal", git.literals)...)
+	rule("allow", "file-write*", each("subpath", writable)...)
 	rule("allow", "file-write*", `(literal "/dev/null")`, `(literal "/dev/zero")`, `(literal "/dev/tty")`,
 		`(literal "/dev/dtracehelper")`, `(regex #"^/dev/(ttys|pty|fd/)")`)
 	// None of the directories can be moved aside and replaced with a link,
 	// which the policy of the next run would follow.
-	rule("deny", "file-write*", each("literal", append(append([]string{}, git.protected...), writable...))...)
+	rule("deny", "file-write*", each("literal", append(git.protected(), writable...))...)
+	// Whatever else is allowed, the owner's repository is not written.
+	rule("deny", "file-write*", "(subpath "+quoteSB(git.common)+")")
 
 	denied := make([]string, 0, len(DefaultDenyRead)+1)
 	for _, p := range DefaultDenyRead {

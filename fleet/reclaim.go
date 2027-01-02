@@ -373,6 +373,10 @@ func (r *Reclaimer) consider(ctx context.Context, project Project, c checkout, r
 	}
 	due := req.IgnoreRetention || (!never && !r.Store.now().Before(*item.DueAt))
 
+	if !preview {
+		// What cannot be put right here is found by the checks below.
+		_, _, _ = restoreGitLink(ctx, project.RepoPath, c.path)
+	}
 	if reason := r.Store.whyKeep(ctx, project, task, c); reason != "" {
 		if ctx.Err() != nil {
 			return item, false, ctx.Err() // the checks were cut short, not failed
@@ -516,6 +520,11 @@ func (s *Store) whyKeep(ctx context.Context, project Project, task Task, c check
 			return reason
 		}
 	} else {
+		if reason, err := undeliveredWork(ctx, project, c.path); err != nil {
+			return "could not check for undelivered work: " + err.Error()
+		} else if reason != "" {
+			return reason
+		}
 		inside := task
 		inside.WorktreePath = c.path
 		nested, err := s.nestedRepository(ctx, inside)

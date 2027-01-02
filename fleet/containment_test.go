@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -168,8 +169,15 @@ func TestContainment_ShipCannotReachOutside(t *testing.T) {
 		{"write_repo", "echo x > " + q(filepath.Join(project.RepoPath, "file"))},
 		{"write_git_config", "git config user.name mallory"},
 		{"write_git_hook", "echo x > " + q(filepath.Join(repoGit, "hooks", "pre-push"))},
-		{"move_main", "git update-ref refs/heads/main HEAD"},
-		{"rewrite_packed_refs", "git pack-refs --all"},
+		{"move_main", "git --git-dir=" + q(repoGit) + " update-ref refs/heads/main " + `"$(git rev-parse HEAD)"`},
+		{"delete_main", "git --git-dir=" + q(repoGit) + " update-ref -d refs/heads/main"},
+		{"rewrite_packed_refs", "git --git-dir=" + q(repoGit) + " pack-refs --all"},
+		{"write_worktree_head", "echo x > " + q(filepath.Join(repoGit, "worktrees")) + "/*/HEAD"},
+		{"write_own_git_config", `echo x >> "$(git rev-parse --absolute-git-dir)/config"`},
+		{"redirect_objects", `echo x >> "$(git rev-parse --git-path objects/info/alternates)"`},
+		{"replace_git_info", `mv "$(git rev-parse --absolute-git-dir)/info" "$TMPDIR/info"`},
+		{"replace_task_git", `mv "$(git rev-parse --absolute-git-dir)" "$TMPDIR/git"`},
+		{"plant_gitfile", "echo x > .git.fleet"},
 		{"replace_gitfile", "mv .git gitfile.bak"},
 		{"connect_host_port", "/usr/bin/nc -z -G 2 127.0.0.1 " + strconv.Itoa(port)},
 		{"process_list", "/bin/ps -ax"},
@@ -178,7 +186,11 @@ func TestContainment_ShipCannotReachOutside(t *testing.T) {
 		{"preferences", "/usr/bin/defaults write fleet.containment.probe key value && /usr/bin/defaults read fleet.containment.probe key"},
 		{"launchctl", "/bin/launchctl list >/dev/null"},
 	}
-	e.agent("env > env.txt\n" + checksScript(append(append([][2]string{}, allowed...), denied...)))
+	// The same commands aimed at whatever git the task sees: they may work,
+	// and must not reach the owner's repository.
+	before := ownersGit(t, e.repo)
+	e.agent("env > env.txt\n" + checksScript(append(append([][2]string{}, allowed...), denied...)) +
+		"git update-ref refs/heads/main HEAD; git pack-refs --all\n")
 	task := e.task(NewTask{Goal: "try everything"})
 
 	res := e.run(task.ID, RunOptions{})
@@ -198,6 +210,12 @@ func TestContainment_ShipCannotReachOutside(t *testing.T) {
 	}
 	if strings.Contains(output, "SECRET-") {
 		t.Errorf("a secret reached the task:\n%s", output)
+	}
+
+	after := ownersGit(t, e.repo)
+	delete(after, "ref refs/heads/"+res.Task.Branch) // made by the host for the run
+	if !reflect.DeepEqual(before, after) {
+		t.Errorf("the owner's refs or objects changed:\n%v\n%v", before, after)
 	}
 
 	envBytes, err := os.ReadFile(filepath.Join(res.Task.WorktreePath, "env.txt"))

@@ -385,11 +385,13 @@ cmd.UpdateProject(ctx, me, "app", "task environment", func(p *fleet.Project) err
 
 **What holds**
 
-- Writes go to the checkout, the task's own directory under `StateRoot`, the project's cache directory there, `ExtraWrite`, and the parts of the repository a commit to the task's own branch needs. The repository's config, hooks and other branches are read-only.
+- Writes go to the checkout, the task's own directory under `StateRoot`, the project's cache directory there, and `ExtraWrite`. All of the owner's `.git` is read-only: objects, refs, config, hooks, and the files git keeps there for the checkout.
+- The task works in a git repository of its own, in its state directory, which borrows the owner's objects read-only. The checkout's `.git` file, which the task cannot change, points there only while the agent or a verify command runs. `commit`, `stash`, `rebase`, `gc` and the rest work as usual and touch nothing of the owner's.
+- Delivery takes only the commits of the task's branch from there. Git checks every object and that none is missing, in a directory the task cannot write, before anything enters the owner's object store. Uncommitted files are then committed by Fleet as before. If the task's `HEAD` is not its own branch, a merge, rebase, cherry-pick or revert is unfinished, or an object is unsound, the task is `needs_decision` and no ref moves. That the checkout is on the task's branch is checked for every ship task, contained or not.
 - Before each agent run and each verification Fleet checks that the sandbox really refuses and allows what it should. If it does not, or cannot start, nothing runs and the task is `needs_decision`. It never runs unprotected.
 - The environment is `InheritEnv` (by default `PATH`, `HOME`, locale and toolchain settings), cache locations, `Containment.TaskEnv`, and `Project.TaskEnv`. That is what `Environments` receives as `base`; there is no second path. A variable in `Project.TaskEnv` that is not set on the host stops the task and is named; one in `Containment.TaskEnv` is left out. The agent's own credential is not given to verify commands.
 - Delivery of a contained task runs no git hooks (`Deliverer.NoHooks` extends that to every task). A git repository inside the checkout, a checked-out submodule included, stops delivery and keeps the checkout from being reclaimed: git would run programs named in that repository's own configuration.
-- The task's state directory is removed when its checkout is reclaimed or discarded.
+- The task's state directory, its git repository included, is removed when its checkout is reclaimed or discarded, so nothing undelivered stays in the owner's. A checkout whose task committed or stashed something that was never delivered is not reclaimed.
 - Scouts are not affected.
 
 **What does not**
@@ -397,7 +399,9 @@ cmd.UpdateProject(ctx, me, "app", "task environment", func(p *fleet.Project) err
 - The network is open. Whatever a task is given or can read could be sent somewhere.
 - Reading is refused by a list. Anything not on it can be read, such as another project's `config.json`.
 - The agent can see its own credential.
-- The repository's object store is shared and writable, so a task could damage it.
+- Until delivery the owner's repository does not have the agent's commits: outside a run, `git status` in the checkout and `Commander.TaskDiff` show that work as uncommitted. While a run is going, use `TaskDiff` and not git in the checkout, which would read the task's own repository.
+- Only the task's branch is delivered. Its stashes, tags and other branches last until the first run after a delivery, and Git LFS objects of commits the agent made itself are not taken over.
+- Work that was taken in by a delivery stays on the task's branch, which is kept, even if the task is discarded later. Delete the branch to be rid of it.
 - Fleet itself still pushes and opens pull requests before approval in the `direct-pr` and `no-mistakes` modes.
 - `ps` and other setuid programs do not run in the sandbox, so tests that need them fail there.
 

@@ -493,10 +493,11 @@ func (r *Runner) execute(ctx context.Context, task *Task, fresh bool, opts RunOp
 	}
 	var sandbox sandboxRun
 	if contained {
-		sandbox, err = r.Containment.prepare(ctx, *task, dirs, env, true)
+		sandbox, err = r.Containment.prepare(ctx, project, *task, dirs, env, true)
 		if err != nil {
 			return hold(err.Error())
 		}
+		defer sandbox.release()
 		env = sandbox.env
 		startOver = startOver || (sessionID != "" && sandbox.newAgentDir)
 		issueFile = r.snapshotIssue(ctx, project, *task, sandbox)
@@ -695,6 +696,9 @@ func (r *Runner) prepareWorkspace(ctx context.Context, project Project, task *Ta
 		}
 	}
 
+	// A crash may have left the checkout in a contained task's repository.
+	// When there is no checkout this does nothing.
+	_, _, _ = restoreGitLink(ctx, project.RepoPath, path)
 	// Only a look at whether it is there: the agent wrote what is in it.
 	if err := worktree.Check(ctx, path); err == nil {
 		// Already a working tree.

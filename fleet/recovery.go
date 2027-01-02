@@ -229,6 +229,9 @@ func (r *Runner) reconcileWorktrees(ctx context.Context, report *RecoveryReport)
 		report.Problems = append(report.Problems, problems...)
 		for _, c := range checkouts {
 			task, exists := byID[c.taskID]
+			if exists && c.registered && !r.Running(task.ID) {
+				_, _, _ = restoreGitLink(ctx, project.RepoPath, c.path)
+			}
 			if exists && task.ProjectID == project.ID && !task.Status.IsTerminal() {
 				continue // owned by an unfinished task
 			}

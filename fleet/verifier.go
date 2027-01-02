@@ -102,18 +102,23 @@ func (v *Verifier) Verify(ctx context.Context, taskID string) (VerifyResult, err
 		return VerifyResult{}, err
 	}
 
+	giveBack := func() {}
 	var steps []verify.Step
 	if task.Shape == ShapeScout {
 		v.Environments.forget(taskID)
 		steps = v.scoutSteps(project, task)
 	} else {
-		commands, err := v.commandSteps(ctx, project, task)
+		commands, release, err := v.commandSteps(ctx, project, task)
+		defer release()
+		giveBack = release
 		if err != nil || ctx.Err() != nil {
 			return v.stopBeforeChecks(ctx, taskID, err)
 		}
 		steps = commands
 	}
 	report := verify.Run(ctx, task.WorktreePath, steps...)
+	// Before the task's status changes: others act on that.
+	giveBack()
 
 	// From here the round is recorded and the task moved on even if ctx has
 	// been cancelled: a task must not be left verifying with no one checking.
@@ -147,46 +152,47 @@ func (v *Verifier) Verify(ctx context.Context, taskID string) (VerifyResult, err
 }
 
 // commandSteps prepares the project's commands as the task's checks, in the
-// task's environment and, when it is contained, in its sandbox.
-func (v *Verifier) commandSteps(ctx context.Context, project Project, task Task) ([]verify.Step, error) {
+// task's environment and, when it is contained, in its sandbox. Call release
+// when they have run; it is never nil.
+func (v *Verifier) commandSteps(ctx context.Context, project Project, task Task) (steps []verify.Step, release func(), err error) {
+	release = func() {}
 	contained := v.Containment != nil
 	if !contained && len(project.VerifyCommands) > 0 {
 		iso, err := v.Store.Isolation(ctx, task.ID)
 		if err != nil {
-			return nil, err
+			return nil, release, err
 		}
 		if iso.lastRunContained {
-			return nil, fmt.Errorf("%w: the agent ran in a sandbox and Verifier.Containment is not set", ErrContainment)
+			return nil, release, fmt.Errorf("%w: the agent ran in a sandbox and Verifier.Containment is not set", ErrContainment)
 		}
 	}
 	base := hostEnvironment()
 	var dirs stateDirs
-	var err error
 	if contained {
 		if dirs, err = v.Containment.dirs(project.ID, task.ID); err != nil {
-			return nil, err
+			return nil, release, err
 		}
 		if base, err = v.Containment.baseEnvironment(project, dirs); err != nil {
-			return nil, err
+			return nil, release, err
 		}
 	}
 	var env []string // nil inherits the host's
 	if contained || v.Environments.enabled() {
 		prepared, err := v.Environments.forVerify(ctx, project, task, base)
 		if err != nil || ctx.Err() != nil {
-			return nil, err
+			return nil, release, err
 		}
 		env = prepared.vars
 		_, _ = v.Store.AppendEvent(ctx, task.ID, EventEnvironment, prepared.event(environmentForVerify))
 	}
 	var sandbox sandboxRun
 	if contained && len(project.VerifyCommands) > 0 {
-		if sandbox, err = v.Containment.prepare(ctx, task, dirs, env, false); err != nil {
-			return nil, err
+		if sandbox, err = v.Containment.prepare(ctx, project, task, dirs, env, false); err != nil {
+			return nil, release, err
 		}
+		release = sandbox.release
 		env = sandbox.env
 	}
-	var steps []verify.Step
 	for _, command := range project.VerifyCommands {
 		step := verify.Shell(command)
 		step.Env = env
@@ -194,12 +200,12 @@ func (v *Verifier) commandSteps(ctx context.Context, project Project, task Task)
 		if contained {
 			step.Display = command
 			if step.Bin, step.Args, err = sandbox.wrap(step.Bin, step.Args...); err != nil {
-				return nil, err
+				return nil, release, err
 			}
 		}
 		steps = append(steps, step)
 	}
-	return steps, nil
+	return steps, release, nil
 }
 
 // stopBeforeChecks hands the owner a task whose checks could not run because

@@ -23,6 +23,9 @@ func runGit(ctx context.Context, dir string, args ...string) (string, error) {
 // runGitRaw is runGit without trimming, for output where leading and
 // trailing whitespace carries meaning.
 func runGitRaw(ctx context.Context, dir string, args ...string) (string, error) {
+	if own, ok := ctx.Value(ownGitKey{}).([]string); ok {
+		args = append(append([]string{}, own...), args...)
+	}
 	if ctx.Value(noHooksKey{}) != nil {
 		args = append([]string{"-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"}, args...)
 	}
@@ -36,6 +39,8 @@ func runGitRaw(ctx context.Context, dir string, args ...string) (string, error) 
 }
 
 type noHooksKey struct{}
+
+type ownGitKey struct{}
 
 // withoutHooks makes every runGit under the returned context leave hooks and
 // the file system monitor alone: a hook can be a file the agent wrote.
