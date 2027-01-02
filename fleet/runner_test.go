@@ -235,7 +235,7 @@ func TestRun_ShipLifecycle(t *testing.T) {
 	}
 
 	wantArgs := []string{"-p", "--output-format", "stream-json", "--verbose", "--max-turns", "100",
-		"--dangerously-skip-permissions", "Fix the flaky login test" + shipDeliveryNote}
+		"--dangerously-skip-permissions", "--append-system-prompt", shipRules, "Fix the flaky login test" + shipDeliveryNote}
 	if got := e.args(1); !reflect.DeepEqual(got, wantArgs) {
 		t.Errorf("args =\n  %q\nwant\n  %q", got, wantArgs)
 	}
@@ -356,7 +356,7 @@ func TestRun_QuestionThenFollowUpResumesSession(t *testing.T) {
 	}
 
 	wantArgs := []string{"-p", "--output-format", "stream-json", "--verbose", "--max-turns", "100",
-		"--dangerously-skip-permissions", "--resume", "sess-1", "用方案 B"}
+		"--dangerously-skip-permissions", "--append-system-prompt", shipRules, "--resume", "sess-1", "用方案 B"}
 	if got := e.args(2); !reflect.DeepEqual(got, wantArgs) {
 		t.Errorf("follow-up args =\n  %q\nwant\n  %q", got, wantArgs)
 	}

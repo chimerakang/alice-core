@@ -366,6 +366,14 @@ func IsDirty(ctx context.Context, path string) (bool, error) {
 	return len(changes) > 0, err
 }
 
+// Check returns nil when path is the top of a working tree, and
+// ErrNotWorktree when it is not. Unlike Changes it does not look at the files,
+// so nothing that is configured inside the tree is run.
+func Check(ctx context.Context, path string) error {
+	_, err := toplevel(ctx, path)
+	return err
+}
+
 // Changes returns the `git status --porcelain` lines for the working tree at
 // path: one entry per modified, staged or untracked file.
 func Changes(ctx context.Context, path string) ([]string, error) {

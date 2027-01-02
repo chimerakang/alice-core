@@ -81,6 +81,12 @@ type Project struct {
 	// VerifyCommands are shell commands run in order, in the task's
 	// worktree, to accept or reject its result. Exit status decides.
 	VerifyCommands []string
+	// TaskEnv lists the host variables a contained ship task of this project
+	// is given, as NAME or NAME=HOST_NAME. Only the names are stored; values
+	// are read from the host's environment when the task runs. Every one is
+	// required: a task for which one is not set stops and says which. It has
+	// no effect without Runner.Containment.
+	TaskEnv []string
 	// MaxConcurrent caps how many of this project's tasks run at once.
 	MaxConcurrent int
 	// Serial makes the project's ship tasks wait for each other's result:
@@ -217,6 +223,18 @@ func (p *Project) normalize() error {
 	}
 	p.VerifyCommands = commands
 	p.DeliverExclude = cleanPatterns(p.DeliverExclude)
+
+	taskEnv := make([]string, 0, len(p.TaskEnv))
+	for _, spec := range p.TaskEnv {
+		if spec = strings.TrimSpace(spec); spec == "" {
+			continue
+		}
+		if err := ValidateEnvSpec(spec); err != nil {
+			return fmt.Errorf("%w: task environment: %v", ErrInvalidProject, err)
+		}
+		taskEnv = append(taskEnv, spec)
+	}
+	p.TaskEnv = taskEnv
 
 	bindings := make(map[string]string, len(p.Bindings))
 	for k, v := range p.Bindings {

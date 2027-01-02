@@ -36,13 +36,17 @@ func (s *Store) RegisterProject(ctx context.Context, p Project) (Project, error)
 	if err != nil {
 		return Project{}, fmt.Errorf("fleet: encode delivery exclusions: %w", err)
 	}
+	taskEnv, err := json.Marshal(p.TaskEnv)
+	if err != nil {
+		return Project{}, fmt.Errorf("fleet: encode task environment: %w", err)
+	}
 	err = s.inTx(ctx, func(tx querier) error {
 		_, err := tx.ExecContext(ctx, `INSERT INTO fleet_projects
 			(id, name, repo_path, remote, default_branch, trust_mode, verify_commands,
-			 max_concurrent, branch_prefix, budget, serial, deliver_exclude, skip_merge_checks, created_at, updated_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			 max_concurrent, branch_prefix, budget, serial, deliver_exclude, skip_merge_checks, task_env, created_at, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			p.ID, p.Name, p.RepoPath, p.Remote, p.DefaultBranch, string(p.TrustMode), string(commands),
-			p.MaxConcurrent, p.BranchPrefix, string(budget), p.Serial, string(exclude), p.SkipMergeChecks, toMillis(now), toMillis(now))
+			p.MaxConcurrent, p.BranchPrefix, string(budget), p.Serial, string(exclude), p.SkipMergeChecks, string(taskEnv), toMillis(now), toMillis(now))
 		if isUniqueViolation(err) {
 			return fmt.Errorf("%w: %s (%s)", ErrProjectExists, p.ID, p.RepoPath)
 		}
@@ -75,17 +79,17 @@ func (s *Store) prepareProject(ctx context.Context, p *Project) error {
 }
 
 const projectColumns = `id, name, repo_path, remote, default_branch, trust_mode, verify_commands,
-	max_concurrent, branch_prefix, budget, serial, deliver_exclude, skip_merge_checks, created_at, updated_at`
+	max_concurrent, branch_prefix, budget, serial, deliver_exclude, skip_merge_checks, task_env, created_at, updated_at`
 
 func scanProject(row interface{ Scan(...any) error }) (Project, error) {
 	var (
 		p                       Project
 		trust, commands, budget string
-		exclude                 string
+		exclude, taskEnv        string
 		created, updated        int64
 	)
 	err := row.Scan(&p.ID, &p.Name, &p.RepoPath, &p.Remote, &p.DefaultBranch, &trust, &commands,
-		&p.MaxConcurrent, &p.BranchPrefix, &budget, &p.Serial, &exclude, &p.SkipMergeChecks, &created, &updated)
+		&p.MaxConcurrent, &p.BranchPrefix, &budget, &p.Serial, &exclude, &p.SkipMergeChecks, &taskEnv, &created, &updated)
 	if err != nil {
 		return Project{}, err
 	}
@@ -104,6 +108,12 @@ func scanProject(row interface{ Scan(...any) error }) (Project, error) {
 	}
 	if p.DeliverExclude == nil {
 		p.DeliverExclude = []string{}
+	}
+	if err := json.Unmarshal([]byte(taskEnv), &p.TaskEnv); err != nil {
+		return Project{}, fmt.Errorf("fleet: decode task environment of %s: %w", p.ID, err)
+	}
+	if p.TaskEnv == nil {
+		p.TaskEnv = []string{}
 	}
 	p.CreatedAt, p.UpdatedAt = fromMillis(created), fromMillis(updated)
 	return p, nil
@@ -198,6 +208,7 @@ func (s *Store) UpdateProject(ctx context.Context, id string, change func(*Proje
 	updated := current
 	updated.VerifyCommands = append([]string(nil), current.VerifyCommands...)
 	updated.DeliverExclude = append([]string(nil), current.DeliverExclude...)
+	updated.TaskEnv = append([]string(nil), current.TaskEnv...)
 	updated.Bindings = make(map[string]string, len(current.Bindings))
 	for k, v := range current.Bindings {
 		updated.Bindings[k] = v
@@ -226,6 +237,10 @@ func (s *Store) UpdateProject(ctx context.Context, id string, change func(*Proje
 	if err != nil {
 		return Project{}, fmt.Errorf("fleet: encode delivery exclusions: %w", err)
 	}
+	taskEnv, err := json.Marshal(updated.TaskEnv)
+	if err != nil {
+		return Project{}, fmt.Errorf("fleet: encode task environment: %w", err)
+	}
 	err = s.inTx(ctx, func(tx querier) error {
 		// Older started tasks have no snapshot. Preserve the current target
 		// before changing the project, including for previously started retries.
@@ -238,10 +253,10 @@ func (s *Store) UpdateProject(ctx context.Context, id string, change func(*Proje
 		}
 		res, err := tx.ExecContext(ctx, `UPDATE fleet_projects SET
 			name = ?, repo_path = ?, remote = ?, default_branch = ?, trust_mode = ?,
-			verify_commands = ?, max_concurrent = ?, branch_prefix = ?, budget = ?, serial = ?, deliver_exclude = ?, skip_merge_checks = ?, updated_at = ?
+			verify_commands = ?, max_concurrent = ?, branch_prefix = ?, budget = ?, serial = ?, deliver_exclude = ?, skip_merge_checks = ?, task_env = ?, updated_at = ?
 			WHERE id = ?`,
 			updated.Name, updated.RepoPath, updated.Remote, updated.DefaultBranch, string(updated.TrustMode),
-			string(commands), updated.MaxConcurrent, updated.BranchPrefix, string(budget), updated.Serial, string(exclude), updated.SkipMergeChecks, toMillis(now), id)
+			string(commands), updated.MaxConcurrent, updated.BranchPrefix, string(budget), updated.Serial, string(exclude), updated.SkipMergeChecks, string(taskEnv), toMillis(now), id)
 		if isUniqueViolation(err) {
 			return fmt.Errorf("%w: %s", ErrProjectExists, updated.RepoPath)
 		}

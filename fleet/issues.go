@@ -52,6 +52,9 @@ type IssueTracker struct {
 	NoComments bool
 	// NoChecklistSync leaves the issue's checklist untouched.
 	NoChecklistSync bool
+	// ExternalItems recognizes acceptance items that are external writes.
+	// Nil uses DefaultExternalItemPatterns.
+	ExternalItems ItemMatcher
 }
 
 var (
@@ -80,6 +83,9 @@ const (
 type IssueItem struct {
 	ID   string `json:"id"`
 	Text string `json:"text"`
+	// External marks an item that is an external write: not the agent's to
+	// complete, and carried out only after approval.
+	External bool `json:"external,omitempty"`
 }
 
 type issueLink struct {
@@ -133,6 +139,11 @@ func (t *IssueTracker) Dispatch(ctx context.Context, projectID string, number in
 	}
 
 	items := openItems(issue)
+	if opts.Shape != ShapeScout {
+		for i := range items {
+			items[i].External = t.ExternalItems.External(items[i].Text)
+		}
+	}
 	task, err := t.Store.CreateTask(ctx, NewTask{
 		ProjectID: projectID, Shape: opts.Shape, Model: opts.Model, Priority: opts.Priority, Budget: opts.Budget,
 		Goal:   issueGoal(number, issue, items),
@@ -168,6 +179,24 @@ func issueGoal(number int, issue *ghissue.IssueContext, items []IssueItem) strin
 		sb.WriteString("\n")
 	}
 	if len(items) == 0 {
+		sb.WriteString("\nDo not edit the issue yourself.")
+		return sb.String()
+	}
+	var own, external []IssueItem
+	for _, item := range items {
+		if item.External {
+			external = append(external, item)
+		} else {
+			own = append(own, item)
+		}
+	}
+	if len(external) > 0 {
+		sb.WriteString("\n" + AfterApprovalNote + "\n\n")
+		for _, item := range external {
+			fmt.Fprintf(&sb, "- %s\n", item.Text)
+		}
+	}
+	if items = own; len(items) == 0 {
 		sb.WriteString("\nDo not edit the issue yourself.")
 		return sb.String()
 	}
@@ -326,7 +355,9 @@ func (t *IssueTracker) syncChecklist(ctx context.Context, task Task, checks []Ve
 	}
 	textOf := map[string]string{}
 	for _, item := range link.Items {
-		textOf[item.ID] = item.Text
+		if !item.External { // nothing has carried it out yet
+			textOf[item.ID] = item.Text
+		}
 	}
 	var ids, want []string
 	for _, id := range declared {

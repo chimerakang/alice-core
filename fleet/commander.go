@@ -40,6 +40,8 @@ type Commander struct {
 	// Issues dispatches from GitHub issues. Defaults to the Scheduler's, or
 	// to one built on Store.
 	Issues *IssueTracker
+	// External carries out approved external actions. Defaults to GitHub.
+	External ExternalHost
 }
 
 // ErrNoActor is returned by every command given without an actor.
@@ -435,7 +437,13 @@ func (c *Commander) discard(ctx context.Context, actor Actor, taskID string) (Ta
 			return task, fmt.Errorf("fleet: remove leftover checkout of task %s: %w", taskID, err)
 		}
 	}
-	_, _ = c.Store.AppendEvent(ctx, taskID, EventDiscarded, map[string]any{"by": actor.ID, "checkout_removed": removed})
+	event := map[string]any{"by": actor.ID, "checkout_removed": removed}
+	if runner := c.runner(); runner != nil {
+		if err := runner.Containment.removeState(task.ProjectID, task.ID); err != nil {
+			event["state_error"] = err.Error()
+		}
+	}
+	_, _ = c.Store.AppendEvent(ctx, taskID, EventDiscarded, event)
 	return task, nil
 }
 
@@ -605,6 +613,11 @@ func (c *Commander) TaskDiff(ctx context.Context, taskID string) (TaskDiff, erro
 	target := []string{base}
 	if !live {
 		target = []string{base, head}
+	} else if nested, err := c.Store.nestedRepository(ctx, task); err != nil {
+		return TaskDiff{}, fmt.Errorf("fleet: diff of task %s: %w", taskID, err)
+	} else if nested != "" {
+		// Compare which commit it is at, and run nothing inside it.
+		target = append([]string{"--ignore-submodules=dirty"}, target...)
 	}
 	out := TaskDiff{Base: base}
 	if out.Stat, err = runGit(ctx, dir, append([]string{"diff", "--stat"}, target...)...); err != nil {
@@ -623,9 +636,10 @@ func (c *Commander) TaskDiff(ctx context.Context, taskID string) (TaskDiff, erro
 		out.Patch, out.Truncated = strings.TrimSuffix(out.Patch, marker), true
 	}
 	if live {
-		changes, err := worktree.Changes(ctx, dir)
+		// New files only, which needs no look at the tracked ones.
+		untracked, err := runGitRaw(ctx, dir, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=dirty")
 		if err == nil {
-			for _, line := range changes {
+			for _, line := range strings.Split(untracked, "\n") {
 				if strings.HasPrefix(line, "?? ") {
 					out.Untracked = append(out.Untracked, changedPaths([]string{line})...)
 				}

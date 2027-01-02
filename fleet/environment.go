@@ -16,16 +16,19 @@ import (
 // "KEY=value" entries.
 //
 // base is the environment the task would get without it: the host's, already
-// cleaned for an agent. The function returns base with its changes, or a list
-// built from nothing when only chosen variables may reach the task. A project
-// with no settings of its own returns base unchanged. base is a copy the
-// function may modify.
+// cleaned for an agent, or for a ship task with Runner.Containment set only
+// the minimum and what Containment.TaskEnv and Project.TaskEnv list. The
+// function returns base with its changes, or a list built from nothing when
+// only chosen variables may reach the task. A project with no settings of its
+// own returns base unchanged. base is a copy the function may modify.
 //
 // Deciding which variables a task may see is this function's job: what it
 // returns reaches the agent, and nothing downstream can tell a secret from
 // any other value. An error stops the task, and its text is stored on the
-// task and shown to the owner, so it must not contain variable values. The
-// function should return promptly and honour ctx.
+// task and shown to the owner, so it must not contain variable values. Return
+// a *MissingCredentialError for something the owner has to supply: the task
+// then waits for a decision instead of failing. The function should return
+// promptly and honour ctx.
 type EnvFunc func(ctx context.Context, project Project, task Task, base []string) ([]string, error)
 
 // Environments gives a task's agent and its verification commands the same
@@ -49,7 +52,8 @@ func NewEnvironments(provide EnvFunc) *Environments {
 
 // EventEnvironment is the event type recorded when a task's environment has
 // been prepared for its agent or its verification. It holds variable names
-// only, never values. It is not recorded when no Environments are set.
+// only, never values. It is not recorded for a task that has neither
+// Environments nor a Containment.
 const EventEnvironment = "environment.prepared"
 
 // What an environment was prepared for, in EventEnvironment.
@@ -75,13 +79,26 @@ func (e taskEnvironment) event(purpose string) map[string]any {
 
 func (e *Environments) enabled() bool { return e != nil && e.provide != nil }
 
+// envBase is what a task's environment is built from.
+type envBase struct {
+	vars []string
+	// listed are entries named in the settings of a contained task. They
+	// are part of what an EnvFunc is given, and reported as set.
+	listed []string
+}
+
+func hostEnvironment() envBase { return envBase{vars: client.CLIEnv()} }
+
 // forRun prepares the environment for a new agent run and keeps it for the
 // verification that follows.
-func (e *Environments) forRun(ctx context.Context, project Project, task Task) (taskEnvironment, error) {
+func (e *Environments) forRun(ctx context.Context, project Project, task Task, base envBase) (taskEnvironment, error) {
 	e.forget(task.ID)
-	env, err := e.resolve(ctx, project, task)
+	env, err := e.resolve(ctx, project, task, base)
 	if err != nil {
 		return taskEnvironment{}, err
+	}
+	if e == nil {
+		return env, nil
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -94,7 +111,10 @@ func (e *Environments) forRun(ctx context.Context, project Project, task Task) (
 
 // forVerify returns the environment the task's agent ran with. When that run
 // was not made through e, for example before a restart, it is prepared anew.
-func (e *Environments) forVerify(ctx context.Context, project Project, task Task) (taskEnvironment, error) {
+func (e *Environments) forVerify(ctx context.Context, project Project, task Task, base envBase) (taskEnvironment, error) {
+	if e == nil {
+		return e.resolve(ctx, project, task, base)
+	}
 	e.mu.Lock()
 	env, ok := e.runs[task.ID]
 	delete(e.runs, task.ID)
@@ -102,7 +122,7 @@ func (e *Environments) forVerify(ctx context.Context, project Project, task Task
 	if ok {
 		return env, nil
 	}
-	return e.resolve(ctx, project, task)
+	return e.resolve(ctx, project, task, base)
 }
 
 // forget drops what forRun kept, for a run that will not be verified.
@@ -115,11 +135,15 @@ func (e *Environments) forget(taskID string) {
 	delete(e.runs, taskID)
 }
 
-func (e *Environments) resolve(ctx context.Context, project Project, task Task) (taskEnvironment, error) {
-	base := client.CLIEnv()
-	vars, err := e.provide(ctx, project, task, slices.Clone(base))
-	if err != nil {
-		return taskEnvironment{}, fmt.Errorf("%s%w", environmentErrorPrefix, err)
+// resolve is the one place a task's environment is put together, with or
+// without an EnvFunc.
+func (e *Environments) resolve(ctx context.Context, project Project, task Task, base envBase) (taskEnvironment, error) {
+	vars := slices.Concat(base.vars, base.listed)
+	if e.enabled() {
+		var err error
+		if vars, err = e.provide(ctx, project, task, vars); err != nil {
+			return taskEnvironment{}, fmt.Errorf("%s%w", environmentErrorPrefix, err)
+		}
 	}
 	if len(vars) == 0 {
 		// To a process launcher an empty list means "inherit everything",
@@ -135,7 +159,7 @@ func (e *Environments) resolve(ctx context.Context, project Project, task Task) 
 	// The provider may have put back what the base had removed, so the
 	// result is cleaned again.
 	env := taskEnvironment{vars: client.CleanCLIEnv(vars), set: []string{}, removed: []string{}}
-	before, after := envMap(base), envMap(env.vars)
+	before, after := envMap(base.vars), envMap(env.vars)
 	for name, value := range after {
 		if old, ok := before[name]; !ok || old != value {
 			env.set = append(env.set, name)

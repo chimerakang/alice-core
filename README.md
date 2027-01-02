@@ -227,12 +227,12 @@ verifier.Environments = envs // a Scheduler fills this in when it is nil
 - **What to return.** The complete environment. `base` is what the agent would get without the function, so a small change is `base` plus entries. Returning an empty list or a malformed entry is an error.
 - **One environment per run.** The function is called at the start of every agent run, including follow-ups and retries, and the verification after that run reuses the result. A changed setting therefore takes effect at the next run. Only when that result is gone (`Verify` called after a restart, say) is the function asked again.
 - **Cleaning.** alice-core removes the nesting-detection variables from whatever is returned and sets its own switches (`ALICE_SKIP_HOOKS`) last. With `Environments` set, verify commands get this cleaned environment too, even for a project that returns `base`.
-- **Failure.** If the environment cannot be prepared before an agent run, no agent starts and the task is `failed`. If it happens before verification, no check runs and the task is `needs_decision`, which keeps the work and session. Neither falls back to the host's environment.
+- **Failure.** If the environment cannot be prepared before an agent run, no agent starts and the task is `failed`. If it happens before verification, no check runs and the task is `needs_decision`, which keeps the work and session. Neither falls back to the host's environment. Return a `*fleet.MissingCredentialError` for something the owner has to supply: the task is then `needs_decision` in both cases, with a reason that starts with `missing credential: `.
 - **Backends.** Claude and Codex Scouts are both started with it. Codex decides by its own `shell_environment_policy` which variables its shell commands see. A Scout's acceptance checks are made by Fleet itself and run no project command, so it does not apply to them, nor to Fleet's own `git` and `gh` calls or the Codex quota probe, which belongs to no project.
 - **Finding the agent.** The agent binary is looked up in the host's `PATH`, not the project's. Set `Runner.Binary` to a path if the host cannot find it.
 - **What is recorded.** Each preparation writes an `environment.prepared` event: `for` (`agent` or `verify`), `applied`, and the names of variables `set` and `removed`. Values are never written. An error returned by the function is stored as the task's reason, so keep values out of it. Output that an agent or a verify command prints is recorded as always: a command that prints a variable puts its value in the record.
 
-**Secrets (alice#208).** Filtering is the embedding application's job, inside this function. alice-core passes on what it returns and cannot tell a secret from any other value. Because agent and verification share one environment, a secret meant only for a verify command would also reach the agent, before the owner has approved anything. Add only variables the project's settings explicitly list as available to its tasks. Note that `base` is the host's environment and may already hold the host's secrets; to give a task nothing that is not listed, build the result from an allowlist instead of appending to `base`. This controls environment variables only. It does not stop an agent from reading files such as the host's `config.json` or using a logged-in `gh`; that needs the other measures in #208.
+**Secrets.** Filtering is the embedding application's job, inside this function: alice-core passes on what it returns and cannot tell a secret from any other value. Without containment `base` is the host's environment and may hold the host's secrets, and a secret added for a verify command also reaches the agent. Set a `Containment` (see [Keeping ship tasks contained](#keeping-ship-tasks-contained)) and `base` for a ship task becomes a short list instead, which the same function then adjusts. Environment variables are only half of it: an agent that is not contained can read files such as the host's `config.json` or use a logged-in `gh`.
 
 A verified ship task is then delivered as far as its trust mode allows. Set `Scheduler.Deliverer` to have this happen automatically:
 
@@ -352,6 +352,78 @@ notifier.SetMode(ctx, fleet.NotifyAFK, &fleet.AFKGrant{
 })
 summary, err := notifier.Back(ctx) // what was handled and what was held
 ```
+
+### Keeping ship tasks contained
+
+A ship agent has full tools, so a worktree alone does not stop it from acting as the owner. A `Containment` runs the agent, and the project's verify commands, which run the agent's code, under macOS `sandbox-exec` with an environment built from a list:
+
+```go
+runner.Containment = &fleet.Containment{ // a Scheduler gives the Verifier the same one
+    StateRoot:      "/path/data/fleet-state",                     // not inside the worktree root, nor around it
+    TaskEnv:        []string{"GH_TOKEN=APP_GITHUB_READ_TOKEN"},   // optional, for every task; a read-only token
+    DenyRead:       []string{"/path/config.json*", "/path/.env*", "/path/data/app.db*"},
+    DenyLocalPorts: []int{8082},                                  // the application's own API
+    SeedFiles:      []string{"~/.claude/CLAUDE.md"},              // copied for the agent, which cannot read ~/.claude
+    Issues:         fleet.GitHubIssues{},                         // gives the agent a snapshot of its issue
+}
+runner.Suspects, err = fleet.NewSuspectMatcher(rules) // nil uses DefaultSuspectRules; an invalid pattern is an error
+
+cmd.UpdateProject(ctx, me, "app", "task environment", func(p *fleet.Project) error {
+    p.TaskEnv = []string{"STRIPE_TEST_KEY", "DB_URL=APP_TEST_DB_URL"} // NAME or NAME=HOST_NAME; names are stored, values are not
+    return nil
+})
+```
+
+**Before deploying**
+
+1. Set `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`) or `ANTHROPIC_API_KEY` in the host process's environment. The sandbox has no keychain. Without either, every ship task stops at `needs_decision` with `missing credential: ...`.
+2. List in `DenyRead` every file of your application that holds a secret, its database and its logs included. Common credential locations (`DefaultDenyRead`) and `.env` files outside the checkout are already refused.
+3. Install the agent CLI outside `~/.claude`, `~/.config` and `~/Library/Application Support`, which a task cannot read.
+4. Use macOS, and do not run the host inside another sandbox: they do not nest.
+5. Do not rely on client-side git hooks for delivery. Git LFS uploads its objects from a `pre-push` hook, for one, and that will not run.
+6. A ship task already in progress continues in a new session, with its original goal and the work in its checkout, because its old session is in `~/.claude`.
+
+**What holds**
+
+- Writes go to the checkout, the task's own directory under `StateRoot`, the project's cache directory there, `ExtraWrite`, and the parts of the repository a commit to the task's own branch needs. The repository's config, hooks and other branches are read-only.
+- Before each agent run and each verification Fleet checks that the sandbox really refuses and allows what it should. If it does not, or cannot start, nothing runs and the task is `needs_decision`. It never runs unprotected.
+- The environment is `InheritEnv` (by default `PATH`, `HOME`, locale and toolchain settings), cache locations, `Containment.TaskEnv`, and `Project.TaskEnv`. That is what `Environments` receives as `base`; there is no second path. A variable in `Project.TaskEnv` that is not set on the host stops the task and is named; one in `Containment.TaskEnv` is left out. The agent's own credential is not given to verify commands.
+- Delivery of a contained task runs no git hooks (`Deliverer.NoHooks` extends that to every task). A git repository inside the checkout, a checked-out submodule included, stops delivery and keeps the checkout from being reclaimed: git would run programs named in that repository's own configuration.
+- The task's state directory is removed when its checkout is reclaimed or discarded.
+- Scouts are not affected.
+
+**What does not**
+
+- The network is open. Whatever a task is given or can read could be sent somewhere.
+- Reading is refused by a list. Anything not on it can be read, such as another project's `config.json`.
+- The agent can see its own credential.
+- The repository's object store is shared and writable, so a task could damage it.
+- Fleet itself still pushes and opens pull requests before approval in the `direct-pr` and `no-mistakes` modes.
+- `ps` and other setuid programs do not run in the sandbox, so tests that need them fail there.
+
+**Was this task contained?** Ask before doing anything with a task that the owner has not looked at:
+
+```go
+iso, err := store.Isolation(ctx, task.ID)
+if err != nil || !iso.Contained {
+    // leave it to the owner; iso.Reason says why
+}
+```
+
+The answer comes from what was recorded as the task ran, not from the current settings. A single agent run or verification outside the sandbox makes it false for good.
+
+**External actions.** Ship agents are told to declare external writes (close or comment on an issue or pull request) in an `external-actions` block instead of making them. Nothing is carried out until you ask for it, and only for a `done` task:
+
+```go
+states, err := store.ExternalActions(ctx, task.ID)      // show these with the approval
+err = cmd.CheckExternalSelection(ctx, task.ID, ids)     // before Approve: refuses an id the task did not declare
+_, err = cmd.Approve(ctx, me, task.ID)
+_, err = cmd.RunExternalActions(ctx, me, task.ID, ids)  // runs the chosen ones once each, audited; call again to retry failures
+```
+
+`Commander.External` replaces the `gh` implementation. An acceptance item that asks for an external write is listed to the agent as one to declare and is not ticked for it; `IssueTracker.ExternalItems` (`fleet.NewItemMatcher`) sets the patterns that recognize one.
+
+**Suspicious calls.** With `Runner.Suspects` set, a tool call that matches a rule is recorded as an `agent.suspicious` event (`rule`, `tool`, `excerpt`) and in the audit log. It is a warning and stops nothing.
 
 Task lifecycle: `queued → running → verifying → review_ready → done`, with `needs_decision`, `failed` and `cancelled` as the exits. A task can also begin as `held`, which leads to `queued` or `cancelled`. `fleet.CanTransition` holds the full table; an illegal change returns a `*fleet.TransitionError`.
 

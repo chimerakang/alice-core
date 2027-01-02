@@ -35,6 +35,11 @@ type Verifier struct {
 	// Runner.Environments; a Scheduler fills it in when it is nil. When
 	// both are nil the commands inherit the host's environment.
 	Environments *Environments
+	// Containment, when set, sandboxes a ship task's checks: they run the
+	// agent's code. It must be the same value as Runner.Containment; a
+	// Scheduler fills it in when it is nil. Checks of a task whose agent ran
+	// contained are refused without it.
+	Containment *Containment
 }
 
 // Verifier defaults.
@@ -78,7 +83,7 @@ type VerifyResult struct {
 // having left its checkout exactly as it found it; those checks are made by
 // this process and run no project command, so Environments does not apply.
 //
-// When the environment for a ship task cannot be prepared no check runs and
+// When the environment or the sandbox for a ship task cannot be prepared no check runs and
 // no round is recorded: the task becomes needs_decision, which keeps the
 // agent's work and session.
 func (v *Verifier) Verify(ctx context.Context, taskID string) (VerifyResult, error) {
@@ -102,21 +107,11 @@ func (v *Verifier) Verify(ctx context.Context, taskID string) (VerifyResult, err
 		v.Environments.forget(taskID)
 		steps = v.scoutSteps(project, task)
 	} else {
-		var env []string
-		if v.Environments.enabled() {
-			prepared, err := v.Environments.forVerify(ctx, project, task)
-			if err != nil || ctx.Err() != nil {
-				return v.stopForEnvironment(ctx, taskID, err)
-			}
-			env = prepared.vars
-			_, _ = v.Store.AppendEvent(ctx, taskID, EventEnvironment, prepared.event(environmentForVerify))
+		commands, err := v.commandSteps(ctx, project, task)
+		if err != nil || ctx.Err() != nil {
+			return v.stopBeforeChecks(ctx, taskID, err)
 		}
-		for _, command := range project.VerifyCommands {
-			step := verify.Shell(command)
-			step.Env = env
-			step.Timeout = v.StepTimeout
-			steps = append(steps, step)
-		}
+		steps = commands
 	}
 	report := verify.Run(ctx, task.WorktreePath, steps...)
 
@@ -137,7 +132,7 @@ func (v *Verifier) Verify(ctx context.Context, taskID string) (VerifyResult, err
 		return VerifyResult{}, err
 	}
 	res := VerifyResult{Attempt: attempt, Passed: report.Passed, Checks: checks}
-	v.recordEvent(recCtx, taskID, res)
+	v.recordEvent(recCtx, task, res)
 
 	next, reason := v.decide(recCtx, ctx, task, report, &res)
 	if next == "" {
@@ -151,15 +146,75 @@ func (v *Verifier) Verify(ctx context.Context, taskID string) (VerifyResult, err
 	return res, nil
 }
 
-// stopForEnvironment hands the owner a task whose checks could not run
-// because its environment could not be prepared.
-func (v *Verifier) stopForEnvironment(ctx context.Context, taskID string, cause error) (VerifyResult, error) {
+// commandSteps prepares the project's commands as the task's checks, in the
+// task's environment and, when it is contained, in its sandbox.
+func (v *Verifier) commandSteps(ctx context.Context, project Project, task Task) ([]verify.Step, error) {
+	contained := v.Containment != nil
+	if !contained && len(project.VerifyCommands) > 0 {
+		iso, err := v.Store.Isolation(ctx, task.ID)
+		if err != nil {
+			return nil, err
+		}
+		if iso.lastRunContained {
+			return nil, fmt.Errorf("%w: the agent ran in a sandbox and Verifier.Containment is not set", ErrContainment)
+		}
+	}
+	base := hostEnvironment()
+	var dirs stateDirs
+	var err error
+	if contained {
+		if dirs, err = v.Containment.dirs(project.ID, task.ID); err != nil {
+			return nil, err
+		}
+		if base, err = v.Containment.baseEnvironment(project, dirs); err != nil {
+			return nil, err
+		}
+	}
+	var env []string // nil inherits the host's
+	if contained || v.Environments.enabled() {
+		prepared, err := v.Environments.forVerify(ctx, project, task, base)
+		if err != nil || ctx.Err() != nil {
+			return nil, err
+		}
+		env = prepared.vars
+		_, _ = v.Store.AppendEvent(ctx, task.ID, EventEnvironment, prepared.event(environmentForVerify))
+	}
+	var sandbox sandboxRun
+	if contained && len(project.VerifyCommands) > 0 {
+		if sandbox, err = v.Containment.prepare(ctx, task, dirs, env, false); err != nil {
+			return nil, err
+		}
+		env = sandbox.env
+	}
+	var steps []verify.Step
+	for _, command := range project.VerifyCommands {
+		step := verify.Shell(command)
+		step.Env = env
+		step.Timeout = v.StepTimeout
+		if contained {
+			step.Display = command
+			if step.Bin, step.Args, err = sandbox.wrap(step.Bin, step.Args...); err != nil {
+				return nil, err
+			}
+		}
+		steps = append(steps, step)
+	}
+	return steps, nil
+}
+
+// stopBeforeChecks hands the owner a task whose checks could not run because
+// its environment or its sandbox could not be prepared.
+func (v *Verifier) stopBeforeChecks(ctx context.Context, taskID string, cause error) (VerifyResult, error) {
 	recCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
 	var reason string
-	if ctx.Err() != nil {
+	var missing *MissingCredentialError
+	switch {
+	case ctx.Err() != nil:
 		reason = verificationInterruptedPrefix + ctx.Err().Error()
-	} else {
+	case errors.As(cause, &missing):
+		reason = missing.Error()
+	default:
 		reason = "verification could not run: " + cause.Error()
 	}
 	task, err := v.Store.Transition(recCtx, taskID, StatusNeedsDecision, reason)
@@ -237,16 +292,18 @@ func feedbackFor(failed verify.Result, output string) string {
 	return sb.String()
 }
 
-func (v *Verifier) recordEvent(ctx context.Context, taskID string, res VerifyResult) {
+func (v *Verifier) recordEvent(ctx context.Context, task Task, res VerifyResult) {
 	steps := make([]map[string]any, 0, len(res.Checks))
 	for _, c := range res.Checks {
 		steps = append(steps, map[string]any{
 			"name": c.Name, "passed": c.Passed, "exit_code": c.ExitCode, "duration_ms": c.Duration.Milliseconds(),
 		})
 	}
-	_, _ = v.Store.AppendEvent(ctx, taskID, EventVerification, map[string]any{
-		"attempt": res.Attempt, "passed": res.Passed, "checks": steps,
-	})
+	payload := map[string]any{"attempt": res.Attempt, "passed": res.Passed, "checks": steps}
+	if task.Shape == ShapeShip {
+		payload["contained"] = v.Containment != nil // see Store.Isolation
+	}
+	_, _ = v.Store.AppendEvent(ctx, task.ID, EventVerification, payload)
 }
 
 // ── scout checks ─────────────────────────────────────────────────────────────

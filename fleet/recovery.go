@@ -244,7 +244,14 @@ func (r *Runner) reconcileWorktrees(ctx context.Context, report *RecoveryReport)
 			}
 			if c.registered {
 				orphan.Branch = c.worktree.Branch
-				if dirty, err := worktree.IsDirty(ctx, c.path); err == nil {
+				nested := ""
+				var nestedErr error
+				if exists {
+					nested, nestedErr = r.Store.nestedRepository(ctx, Task{ID: task.ID, WorktreePath: c.path})
+				}
+				if nested != "" || nestedErr != nil {
+					orphan.Dirty = true // not looked into, so not known to be clean
+				} else if dirty, err := worktree.IsDirty(ctx, c.path); err == nil {
 					orphan.Dirty = dirty
 				}
 			} else {
@@ -258,7 +265,7 @@ func (r *Runner) reconcileWorktrees(ctx context.Context, report *RecoveryReport)
 			if !exists || task.ProjectID != project.ID {
 				orphan.KeepReason = keepNoTask
 			} else {
-				orphan.KeepReason = whyKeep(detailCtx, project, task, c)
+				orphan.KeepReason = r.Store.whyKeep(detailCtx, project, task, c)
 				if orphan.KeepReason != "" && detailCtx.Err() != nil {
 					orphan.KeepReason = keepNotChecked
 				}

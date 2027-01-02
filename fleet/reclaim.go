@@ -373,7 +373,7 @@ func (r *Reclaimer) consider(ctx context.Context, project Project, c checkout, r
 	}
 	due := req.IgnoreRetention || (!never && !r.Store.now().Before(*item.DueAt))
 
-	if reason := whyKeep(ctx, project, task, c); reason != "" {
+	if reason := r.Store.whyKeep(ctx, project, task, c); reason != "" {
 		if ctx.Err() != nil {
 			return item, false, ctx.Err() // the checks were cut short, not failed
 		}
@@ -405,10 +405,15 @@ func (r *Reclaimer) consider(ctx context.Context, project Project, c checkout, r
 		return item, listed, nil
 	}
 	item.Action = ReclaimRemoved
-	_, _ = r.Store.AppendEvent(recCtx, task.ID, EventWorktreeReclaimed, map[string]any{
+	event := map[string]any{
 		"path": c.path, "branch": c.worktree.Branch, "commit": c.worktree.Head,
 		"size_bytes": item.SizeBytes, "unfinished": item.Unfinished, "by": by,
-	})
+	}
+	// A retry starts a new session, so nothing will ask for the old one.
+	if err := r.Runner.Containment.removeState(project.ID, task.ID); err != nil {
+		event["state_error"] = err.Error()
+	}
+	_, _ = r.Store.AppendEvent(recCtx, task.ID, EventWorktreeReclaimed, event)
 	return item, true, nil
 }
 
@@ -462,7 +467,7 @@ func unrecordedBranch(project Project, task Task, c checkout) string {
 
 // whyKeep says what would be lost, or could not be ruled out, if the
 // checkout of an ended task were removed. "" means it can go. It only reads.
-func whyKeep(ctx context.Context, project Project, task Task, c checkout) string {
+func (s *Store) whyKeep(ctx context.Context, project Project, task Task, c checkout) string {
 	switch {
 	case !c.registered:
 		return "not a registered git worktree of the project"
@@ -511,6 +516,15 @@ func whyKeep(ctx context.Context, project Project, task Task, c checkout) string
 			return reason
 		}
 	} else {
+		inside := task
+		inside.WorktreePath = c.path
+		nested, err := s.nestedRepository(ctx, inside)
+		if err != nil {
+			return "could not check for repositories inside it: " + err.Error()
+		}
+		if nested != "" {
+			return "it holds a git repository the agent could have set up: " + nested
+		}
 		changes, err := worktree.Changes(ctx, c.path)
 		if err != nil {
 			return "could not check for changes: " + err.Error()

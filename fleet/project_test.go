@@ -83,8 +83,8 @@ func TestRegisterProject_Defaults(t *testing.T) {
 	want := Project{
 		ID: "my-project", Name: "My Project", RepoPath: repo, Remote: "", DefaultBranch: "main",
 		TrustMode: TrustLocalOnly, VerifyCommands: []string{}, MaxConcurrent: 1, BranchPrefix: "alice/",
-		DeliverExclude: []string{},
-		Bindings:       map[string]string{}, CreatedAt: p.CreatedAt, UpdatedAt: p.UpdatedAt,
+		DeliverExclude: []string{}, TaskEnv: []string{},
+		Bindings: map[string]string{}, CreatedAt: p.CreatedAt, UpdatedAt: p.UpdatedAt,
 	}
 	if !reflect.DeepEqual(p, want) {
 		t.Fatalf("project =\n  %+v\nwant\n  %+v", p, want)

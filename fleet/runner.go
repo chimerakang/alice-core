@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"github.com/chimerakang/alice-core/chat"
-	"github.com/chimerakang/alice-core/client"
 	"github.com/chimerakang/alice-core/process"
 	"github.com/chimerakang/alice-core/worktree"
 )
@@ -81,6 +80,11 @@ type Runner struct {
 	// cannot be prepared fails; it never falls back to the host's. Give the
 	// Verifier the same value. Nil runs agents with client.CLIEnv.
 	Environments *Environments
+	// Containment, when set, sandboxes ship tasks. Nil runs them with the
+	// host's own access. Give the Verifier the same value.
+	Containment *Containment
+	// Suspects, when set, flags tool calls of ship tasks for the owner.
+	Suspects *SuspectMatcher
 
 	mu   sync.Mutex
 	runs map[string]*activeRun
@@ -388,11 +392,41 @@ func (r *Runner) execute(ctx context.Context, task *Task, fresh bool, opts RunOp
 	if task.Shape == ShapeScout && strings.TrimSpace(r.ReportRoot) == "" {
 		return runEnd{}, errors.New("fleet: Runner.ReportRoot is required to run scout tasks")
 	}
-	env := client.CLIEnv()
-	if r.Environments.enabled() {
-		prepared, err := r.Environments.forRun(ctx, project, *task)
+	// hold ends a run that never started its agent, for the owner to decide.
+	// A stop that was asked for meanwhile is what ended it.
+	hold := func(reason string) (runEnd, error) {
+		end := runEnd{status: StatusNeedsDecision, reason: reason}
+		mode, why := run.stopped()
+		switch {
+		case mode == stopCancel:
+			end = runEnd{status: StatusCancelled, reason: why, requested: true}
+		case mode == stopInterrupt:
+			end.reason, end.requested = why, true
+		case ctx.Err() != nil:
+			end.reason = runnerStoppedPrefix + ctx.Err().Error()
+		}
+		return end, nil
+	}
+	contained := task.Shape == ShapeShip && r.Containment != nil
+	base := hostEnvironment()
+	var dirs stateDirs
+	var missing *MissingCredentialError
+	if contained {
+		if dirs, err = r.Containment.dirs(project.ID, task.ID); err == nil {
+			base, err = r.Containment.baseEnvironment(project, dirs)
+		}
+		if err != nil {
+			return hold(err.Error())
+		}
+	}
+	env := base.vars
+	if contained || r.Environments.enabled() {
+		prepared, err := r.Environments.forRun(ctx, project, *task, base)
 		if ctx.Err() != nil {
-			return runEnd{status: StatusNeedsDecision, reason: runnerStoppedPrefix + ctx.Err().Error()}, nil
+			return hold("")
+		}
+		if errors.As(err, &missing) {
+			return hold(missing.Error())
 		}
 		if err != nil {
 			return runEnd{}, err
@@ -445,9 +479,49 @@ func (r *Runner) execute(ctx context.Context, task *Task, fresh bool, opts RunOp
 			sessionID = ""
 		}
 	}
-	args := r.buildArgs(*task, sessionID, r.prompt(*task, sessionID, opts))
+	label := filepath.Base(binary)
+	var issueFile string
+	startOver := false // the session exists but this run cannot reach it
+	if sessionID != "" && task.Shape == ShapeShip {
+		// Sessions live in the task's state directory when contained and in
+		// the owner's home when not, and neither is read from the other.
+		inside, err := r.Store.sessionContained(ctx, task.ID, sessionID)
+		if err != nil {
+			return runEnd{}, err
+		}
+		startOver = inside != contained
+	}
+	var sandbox sandboxRun
+	if contained {
+		sandbox, err = r.Containment.prepare(ctx, *task, dirs, env, true)
+		if err != nil {
+			return hold(err.Error())
+		}
+		env = sandbox.env
+		startOver = startOver || (sessionID != "" && sandbox.newAgentDir)
+		issueFile = r.snapshotIssue(ctx, project, *task, sandbox)
+	}
+	var prompt string
+	if startOver {
+		sessionID = ""
+		prompt = r.prompt(*task, "", RunOptions{}) + "\n\nYou worked on this before, in a session that cannot be continued. That work is already in the checkout: look at it first, then carry on."
+		if instruction := strings.TrimSpace(opts.Instruction); instruction != "" {
+			prompt += "\n\n" + instruction
+		}
+	} else {
+		prompt = r.prompt(*task, sessionID, opts)
+	}
+	if issueFile != "" && sessionID == "" {
+		prompt += "\n\nYou have no GitHub identity of your own. A snapshot of the issue and its comments, taken just now, is at " + issueFile
+	}
+	args := r.buildArgs(*task, sessionID, prompt)
 	if codex {
 		args = r.codexScoutArgs(codexTask, opts)
+	}
+	if contained {
+		if binary, args, err = sandbox.wrap(binary, args...); err != nil {
+			return runEnd{}, fmt.Errorf("start agent: %w", err)
+		}
 	}
 	timeout := r.RunTimeout
 	if timeout <= 0 {
@@ -460,7 +534,7 @@ func (r *Runner) execute(ctx context.Context, task *Task, fresh bool, opts RunOp
 		Timeout:   timeout,
 		LogPrefix: "fleet.run",
 		// The prompt is in the task record; keep it out of the process log.
-		LogLabel: fmt.Sprintf("%s (task %s, %s)", filepath.Base(binary), task.ID, task.Shape),
+		LogLabel: fmt.Sprintf("%s (task %s, %s)", label, task.ID, task.Shape),
 	}, binary, args...)
 	defer cancel()
 
@@ -477,9 +551,11 @@ func (r *Runner) execute(ctx context.Context, task *Task, fresh bool, opts RunOp
 	}
 	// If a stop arrived before the process existed, attach delivers it now.
 	run.attach(cmd.Process.Pid, r.stopGrace())
-	_, _ = r.Store.AppendEvent(ctx, task.ID, EventRunStarted, map[string]any{
-		"dir": dir, "resumed": sessionID != "", "pid": cmd.Process.Pid,
-	})
+	startedEvent := map[string]any{"dir": dir, "resumed": sessionID != "", "pid": cmd.Process.Pid}
+	if task.Shape == ShapeShip {
+		startedEvent["contained"] = contained // see Store.Isolation
+	}
+	_, _ = r.Store.AppendEvent(context.WithoutCancel(ctx), task.ID, EventRunStarted, startedEvent)
 
 	if opts.OnStart != nil {
 		opts.OnStart(*task)
@@ -501,6 +577,9 @@ func (r *Runner) execute(ctx context.Context, task *Task, fresh bool, opts RunOp
 	}
 	mode, stopReason := run.stopped()
 	exitDetail := strings.TrimSpace(stderr.String())
+	if task.Shape == ShapeShip && end.text != "" {
+		r.noteExternalActions(context.WithoutCancel(ctx), task.ID, end.text)
+	}
 
 	var quota *QuotaExhaustion
 	failed := waitErr != nil || stream.result == nil || stream.result.IsError
@@ -565,6 +644,8 @@ func (r *Runner) execute(ctx context.Context, task *Task, fresh bool, opts RunOp
 		end.reportPath = path
 		_, _ = r.Store.AppendEvent(context.WithoutCancel(ctx), task.ID, EventReport, map[string]any{"path": path})
 		end.status, end.reason = StatusVerifying, "report written"
+	case reportedMissingCredential(end.text) != "":
+		end.status, end.reason = StatusNeedsDecision, MissingCredentialPrefix+reportedMissingCredential(end.text)
 	case chat.AssistantAwaitsInput(end.text):
 		end.status, end.reason = StatusNeedsDecision, "agent is waiting for an answer"
 	default:
@@ -614,7 +695,8 @@ func (r *Runner) prepareWorkspace(ctx context.Context, project Project, task *Ta
 		}
 	}
 
-	if _, err := worktree.IsDirty(ctx, path); err == nil {
+	// Only a look at whether it is there: the agent wrote what is in it.
+	if err := worktree.Check(ctx, path); err == nil {
 		// Already a working tree.
 	} else if !errors.Is(err, worktree.ErrNotWorktree) {
 		return "", err
@@ -766,7 +848,7 @@ func (r *Runner) buildArgs(task Task, sessionID, prompt string) []string {
 		// is denied instead.
 		args = append(args, "--tools", strings.Join(r.scoutTools(), ","), "--strict-mcp-config")
 	} else {
-		args = append(args, "--dangerously-skip-permissions")
+		args = append(args, "--dangerously-skip-permissions", "--append-system-prompt", shipRules)
 	}
 	if sessionID != "" {
 		args = append(args, "--resume", sessionID)
@@ -833,6 +915,53 @@ func (r *Runner) writeReport(task Task, text string) (string, error) {
 		return "", err
 	}
 	return path, nil
+}
+
+func reportedMissingCredential(text string) string {
+	what, _ := parseMissingCredential(text)
+	return what
+}
+
+// noteExternalActions records what the agent declared it left for after
+// approval.
+func (r *Runner) noteExternalActions(ctx context.Context, taskID, text string) {
+	actions, found, err := ParseExternalActions(text)
+	if !found {
+		return
+	}
+	if err != nil {
+		// Keep the earlier declaration; the owner sees why this one failed.
+		r.record(ctx, taskID, EventExternalInvalid, map[string]string{"error": err.Error()})
+		return
+	}
+	r.record(ctx, taskID, EventExternalDeclared, map[string]any{"actions": actions})
+}
+
+// snapshotIssue writes the task's issue where the agent can read it, and
+// returns the file's path, or "" when there is nothing to write.
+func (r *Runner) snapshotIssue(ctx context.Context, project Project, task Task, sandbox sandboxRun) string {
+	if r.Containment.Issues == nil || task.Source.Kind != SourceIssue || task.Source.IssueNumber <= 0 {
+		return ""
+	}
+	failed := func(err error) string {
+		r.record(ctx, task.ID, EventIssueError, map[string]any{"op": "snapshot", "error": err.Error()})
+		return ""
+	}
+	issue, err := r.Containment.Issues.Fetch(ctx, project.RepoPath, task.Source.IssueNumber)
+	if err != nil {
+		return failed(err)
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "# Issue #%d: %s\n\nState: %s\nLabels: %s\n\n%s\n", task.Source.IssueNumber,
+		issue.Title, issue.State, strings.Join(issue.Labels, ", "), issue.Body)
+	for _, c := range issue.Comments {
+		fmt.Fprintf(&b, "\n## Comment by %s at %s\n\n%s\n", c.Author, c.CreatedAt.UTC().Format(time.RFC3339), c.Body)
+	}
+	name := fmt.Sprintf("issue-%d.md", task.Source.IssueNumber)
+	if err := sandbox.writeFile(filepath.Join(filepath.Base(sandbox.dirs.tmp), name), []byte(b.String())); err != nil {
+		return failed(err)
+	}
+	return filepath.Join(sandbox.dirs.tmp, name)
 }
 
 // repoRelativePaths rewrites paths inside the task's checkout as paths
@@ -920,6 +1049,7 @@ func (r *Runner) consume(ctx context.Context, task *Task, stdout interface{ Read
 	recCtx := context.WithoutCancel(ctx)
 	var sum streamSummary
 	model := firstNonEmpty(task.Model, r.DefaultModel)
+	flagged := map[string]bool{}
 
 	scanner := bufio.NewScanner(stdout)
 	scanner.Buffer(make([]byte, 0, 64*1024), maxStreamLine)
@@ -983,6 +1113,7 @@ func (r *Runner) consume(ctx context.Context, task *Task, stdout interface{ Read
 					r.record(recCtx, task.ID, EventAgentToolUse, map[string]any{
 						"id": blk.ID, "tool": blk.Name, "input": clipJSON(blk.Input, maxEventInput),
 					})
+					r.flagSuspicious(recCtx, *task, blk.Name, blk.Input, flagged)
 				}
 			}
 		case "user":

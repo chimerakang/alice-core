@@ -68,6 +68,9 @@ type CommandStep struct {
 	Timeout time.Duration
 	// OutputLimit caps captured output in bytes. Zero means DefaultOutputLimit.
 	OutputLimit int
+	// Display, when set, is reported and logged as the command line. Use it
+	// when Bin is a launcher around the command that matters.
+	Display string
 }
 
 // Command returns a Step that runs bin with args, without a shell.
@@ -103,6 +106,9 @@ func (s *CommandStep) Name() string {
 
 // CommandLine returns the command as it would be typed, for display.
 func (s *CommandStep) CommandLine() string {
+	if s.Display != "" {
+		return s.Display
+	}
 	if s.Bin == "sh" && len(s.Args) == 2 && s.Args[0] == "-c" {
 		return s.Args[1]
 	}
@@ -131,6 +137,7 @@ func (s *CommandStep) Run(ctx context.Context, dir string) Result {
 		Timeout:     timeout,
 		OutputLimit: limit,
 		LogPrefix:   "verify",
+		LogLabel:    s.Display,
 	}, s.Bin, s.Args...)
 	res.Duration = time.Since(start)
 	res.Output = string(out)

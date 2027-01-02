@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/chimerakang/alice-core/verify"
-	"github.com/chimerakang/alice-core/worktree"
 )
 
 // Deliverer takes a verified ship task the rest of the way, as far as its
@@ -51,6 +50,41 @@ type Deliverer struct {
 	// DefaultExclude are delivery exclusions applied to every project, in
 	// addition to each project's own DeliverExclude.
 	DefaultExclude []string
+	// NoHooks keeps git hooks from running in any delivery. They never run
+	// in the delivery of a task that ran contained, whatever this says: a
+	// hook in the checkout is code the agent wrote.
+	NoHooks bool
+}
+
+// gitContext is the context for the git commands that deliver a task.
+func (d *Deliverer) gitContext(ctx context.Context, task Task) (context.Context, error) {
+	if d.NoHooks {
+		return withoutHooks(ctx), nil
+	}
+	iso, err := d.Store.Isolation(ctx, task.ID)
+	if err != nil {
+		return nil, err
+	}
+	if iso.ContainedRuns > 0 {
+		return withoutHooks(ctx), nil
+	}
+	return ctx, nil
+}
+
+// uncommitted lists the changes in a checkout as `git status --porcelain`
+// does, running no more than the other git commands under ctx.
+func uncommitted(ctx context.Context, dir string) ([]string, error) {
+	out, err := runGitRaw(ctx, dir, "status", "--porcelain", "--untracked-files=all")
+	if err != nil {
+		return nil, fmt.Errorf("git status: %s", orUnknown(out))
+	}
+	var lines []string
+	for _, line := range strings.Split(out, "\n") {
+		if strings.TrimSpace(line) != "" {
+			lines = append(lines, line)
+		}
+	}
+	return lines, nil
 }
 
 // Event types written by the Deliverer.
@@ -108,6 +142,9 @@ func (d *Deliverer) Deliver(ctx context.Context, taskID string) (Delivery, error
 	if err != nil {
 		return Delivery{}, err
 	}
+	if ctx, err = d.gitContext(ctx, task); err != nil {
+		return Delivery{}, err
+	}
 
 	project = task.deliveryProject(project)
 
@@ -128,6 +165,12 @@ func (d *Deliverer) Deliver(ctx context.Context, taskID string) (Delivery, error
 		return block("no-mistakes mode requires verification commands, and project %s has none", project.ID)
 	}
 
+	if nested, err := d.Store.nestedRepository(ctx, task); err != nil {
+		return block("delivery failed: %v", err)
+	} else if nested != "" {
+		return block("refusing to deliver: %s is a git repository inside the checkout, and git would run what its configuration names outside the task's sandbox; remove it or deliver by hand", nested)
+	}
+
 	// Whatever the agent left uncommitted is committed for it, so the branch
 	// holds the whole result and the checkout can later be removed safely.
 	//
@@ -141,7 +184,7 @@ func (d *Deliverer) Deliver(ctx context.Context, taskID string) (Delivery, error
 	if err != nil {
 		return block("delivery failed: cannot leave out the excluded changes: %v", err)
 	}
-	changes, err := worktree.Changes(ctx, task.WorktreePath)
+	changes, err := uncommitted(ctx, task.WorktreePath)
 	if err != nil {
 		return block("delivery failed: %v", err)
 	}
@@ -252,7 +295,11 @@ func (d *Deliverer) Approve(ctx context.Context, taskID, approver string) (Task,
 	var landed string
 	switch task.TrustMode {
 	case TrustLocalOnly:
-		if err := fastForward(ctx, project, task.Branch); err != nil {
+		gitCtx, err := d.gitContext(ctx, task)
+		if err != nil {
+			return Task{}, err
+		}
+		if err := fastForward(gitCtx, project, task.Branch); err != nil {
 			return Task{}, err
 		}
 		landed = "fast-forwarded " + project.DefaultBranch
